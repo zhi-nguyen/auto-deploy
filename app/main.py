@@ -46,7 +46,8 @@ def create_app() -> FastAPI:
     @app.middleware("http")
     async def loopback_host_guard(request: Request, call_next: object) -> Response:
         # Block DNS rebinding attempts against all HTTP endpoints.
-        if not validate_host_header(request.headers.get("host"), settings.app_port):
+        active_settings = request.app.state.settings
+        if not validate_host_header(request.headers.get("host"), active_settings.app_port):
             return JSONResponse(
                 status_code=status.HTTP_403_FORBIDDEN,
                 content={"detail": "Forbidden Host header."},
@@ -67,10 +68,11 @@ def create_app() -> FastAPI:
 
     @app.get("/", include_in_schema=False)
     async def serve_index(request: Request) -> Response:
+        active_settings = request.app.state.settings
         query_token = request.query_params.get(SESSION_QUERY_PARAM)
         cookie_token = request.cookies.get(SESSION_COOKIE_NAME)
-        is_valid_query = verify_session_token(query_token, settings.app_session_token)
-        is_valid_cookie = verify_session_token(cookie_token, settings.app_session_token)
+        is_valid_query = verify_session_token(query_token, active_settings.app_session_token)
+        is_valid_cookie = verify_session_token(cookie_token, active_settings.app_session_token)
 
         if not is_valid_query and not is_valid_cookie:
             return JSONResponse(
@@ -88,7 +90,7 @@ def create_app() -> FastAPI:
         if is_valid_query:
             response.set_cookie(
                 key=SESSION_COOKIE_NAME,
-                value=settings.app_session_token,
+                value=active_settings.app_session_token,
                 httponly=True,
                 samesite="strict",
                 secure=False,
