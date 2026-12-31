@@ -9,7 +9,7 @@ from collections.abc import Callable
 from app.core.constants import POSIX_ENV_FILE_MODE, POSIX_EXEC_MODE
 from app.core.security import quote_arg, validate_git_branch, validate_git_url
 from app.infra.os_adapters.base import OsAdapter
-from app.infra.ssh_client import AsyncSSHClient
+from app.infra.ssh_client import AsyncSSHClient, RemoteCommandError
 
 
 async def clone_git_release(
@@ -54,7 +54,7 @@ async def clone_git_release(
         if deploy_key_content and deploy_key_content.strip():
             normalized = deploy_key_content.replace("\r\n", "\n").replace("\r", "\n").strip() + "\n"
             await ssh.upload_bytes(normalized.encode("utf-8"), tmp_key, mode=POSIX_ENV_FILE_MODE)
-            ssh_cmd = f"ssh -i {tmp_key} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+            ssh_cmd = f"ssh -i {tmp_key} -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new"
             env_prefix += f" GIT_SSH_COMMAND={quote_arg(ssh_cmd)}"
         elif git_token and git_token.strip():
             # Avoid passing secrets on argv or saving them into .git/config.
@@ -81,13 +81,22 @@ async def clone_git_release(
             f"{env_prefix} git clone --depth 1 --branch {quote_arg(safe_branch)} "
             f"{quote_arg(safe_url)} {quote_arg(target_dir)}"
         )
-        await ssh.run_command(
-            clone_cmd,
-            on_stdout=on_log,
-            on_stderr=on_log,
-            cancel_event=cancel_event,
-            check=True,
-        )
+        try:
+            await ssh.run_command(
+                clone_cmd,
+                on_stdout=on_log,
+                on_stderr=on_log,
+                cancel_event=cancel_event,
+                check=True,
+            )
+        except RemoteCommandError as exc:
+            err_lower = str(exc).lower()
+            if git_token and ("permission denied" in err_lower or "cannot run" in err_lower):
+                raise RemoteCommandError(
+                    exc.exit_status,
+                    f"{exc} (Check if /tmp is mounted with 'noexec', which blocks GIT_ASKPASS.)",
+                ) from exc
+            raise
     finally:
         # Always wipe temporary deploy keys / askpass files from VPS /tmp.
         await ssh.run_command(

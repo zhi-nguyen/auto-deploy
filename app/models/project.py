@@ -10,6 +10,7 @@ from app.core.constants import (
     DEPLOY_MODE_NATIVE,
     MAX_PORT,
     MIN_PORT,
+    RESERVED_NGINX_PORTS,
     SOURCE_TYPE_GIT,
     SOURCE_TYPE_LOCAL,
 )
@@ -85,6 +86,7 @@ class DeployConfig(BaseModel):
     generate_docker_templates: bool = False
     custom_dockerfile: str | None = None
     custom_compose: str | None = None
+    extra_dockerfiles: dict[str, str] = Field(default_factory=dict)
     nginx_enabled: bool = False
     domain: str | None = None
     ssl_enabled: bool = False
@@ -119,6 +121,17 @@ class DeployConfig(BaseModel):
     @classmethod
     def _check_shared_items(cls, items: list[str]) -> list[str]:
         return [validate_shared_relpath(item) for item in items if item.strip()]
+
+    @field_validator("extra_dockerfiles")
+    @classmethod
+    def _check_extra_dockerfiles(cls, files: dict[str, str]) -> dict[str, str]:
+        validated: dict[str, str] = {}
+        for rel_path, content in files.items():
+            safe_rel = validate_shared_relpath(rel_path)
+            if not safe_rel.endswith("Dockerfile"):
+                raise ValueError(f"extra_dockerfiles key must target a Dockerfile: {rel_path!r}")
+            validated[safe_rel] = content
+        return validated
 
     @field_validator("healthcheck_path")
     @classmethod
@@ -183,6 +196,15 @@ class DeployConfig(BaseModel):
             raise ValueError("domain is required when Nginx reverse proxy is enabled.")
         if self.ssl_enabled and (not self.nginx_enabled or not self.domain or not self.ssl_email):
             raise ValueError("SSL requires Nginx enabled, a valid domain, and ssl_email.")
+        if (
+            self.deploy_mode == DEPLOY_MODE_DOCKER
+            and self.nginx_enabled
+            and self.app_port in RESERVED_NGINX_PORTS
+        ):
+            raise ValueError(
+                f"Docker host port {self.app_port} conflicts with Nginx. "
+                "Set App Port to a non-80/443 port (e.g. 8080) when running behind Nginx."
+            )
 
 
 class TemplatePreviewRequest(BaseModel):

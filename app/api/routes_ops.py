@@ -9,10 +9,20 @@ from pydantic import BaseModel, Field
 
 from app.api.deps import require_session_http
 from app.core.config import AppSettings
-from app.core.constants import CURRENT_SYMLINK_NAME, DEPLOY_MODE_DOCKER, MAX_PORT, MIN_PORT
+from app.core.constants import (
+    CURRENT_SYMLINK_NAME,
+    DEPLOY_MODE_DOCKER,
+    MAX_PORT,
+    MIN_PORT,
+    RELEASES_DIR_NAME,
+)
 from app.core.redactor import SecretRedactor
-from app.core.security import validate_service_name
-from app.infra.docker_ops import rollback_dockerfile_container
+from app.core.security import quote_arg, validate_release_id, validate_service_name
+from app.infra.docker_ops import (
+    find_compose_file_in_dir,
+    rollback_docker_compose,
+    rollback_dockerfile_container,
+)
 from app.infra.known_hosts import KnownHostsManager
 from app.infra.native_ops import list_releases, rollback_native_release
 from app.infra.ssh_client import AsyncSSHClient, HostKeyVerificationError, RemoteCommandError
@@ -59,6 +69,7 @@ class RollbackRequest(BaseModel):
     mode: str = "native"
     service_name: str = "app"
     app_port: int = Field(default=8000, ge=MIN_PORT, le=MAX_PORT)
+    shared_items: list[str] = Field(default_factory=list)
 
 
 class RollbackResponse(BaseModel):
@@ -136,11 +147,12 @@ async def preview_templates(payload: TemplatePreviewRequest) -> TemplatePreviewR
 async def get_vps_releases(vps: VPSConfig, request: Request) -> ReleaseListResponse:
     """List deployed releases on VPS (newest first) and current symlink target."""
     settings, known_hosts = _get_infra(request)
+    redactor = SecretRedactor(vps.secret_values())
     try:
         async with AsyncSSHClient(
             vps,
             known_hosts,
-            redactor=SecretRedactor(vps.secret_values()),
+            redactor=redactor,
             connect_timeout=settings.ssh_connect_timeout_seconds,
         ) as ssh:
             releases, current_id = await list_releases(ssh, vps.vps_path)
@@ -148,27 +160,64 @@ async def get_vps_releases(vps: VPSConfig, request: Request) -> ReleaseListRespo
     except HostKeyVerificationError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=exc.info.message) from exc
     except Exception as exc:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=redactor.redact(str(exc)),
+        ) from exc
 
 
 @router.post("/rollback", response_model=RollbackResponse)
 async def rollback_vps(payload: RollbackRequest, request: Request) -> RollbackResponse:
-    """Rollback either Native current symlink or Dockerfile ':prev' container."""
+    """Rollback Native current symlink, Docker Compose release, or Dockerfile ':prev' container."""
     settings, known_hosts = _get_infra(request)
+    redactor = SecretRedactor(payload.vps.secret_values())
     try:
         async with AsyncSSHClient(
             payload.vps,
             known_hosts,
-            redactor=SecretRedactor(payload.vps.secret_values()),
+            redactor=redactor,
             connect_timeout=settings.ssh_connect_timeout_seconds,
         ) as ssh:
             if payload.mode.lower() == DEPLOY_MODE_DOCKER:
-                shared_env = posixpath.join(payload.vps.vps_path, "shared", ".env")
+                shared_dir = posixpath.join(payload.vps.vps_path, "shared")
+                shared_env = posixpath.join(shared_dir, ".env")
+                target_id = payload.target_release_id
+                if not target_id:
+                    releases, current_id = await list_releases(ssh, payload.vps.vps_path)
+                    candidates = [r for r in releases if r != current_id]
+                    if candidates:
+                        target_id = candidates[0]
+                if target_id:
+                    safe_target_id = validate_release_id(target_id)
+                    target_dir = posixpath.join(payload.vps.vps_path, RELEASES_DIR_NAME, safe_target_id)
+                    if await find_compose_file_in_dir(ssh, target_dir):
+                        env_probe = await ssh.run_command(
+                            f"[ -f {quote_arg(shared_env)} ] && echo YES || echo NO",
+                            check=False,
+                        )
+                        env_for_compose = shared_env if "YES" in env_probe.stdout else None
+                        await rollback_docker_compose(
+                            ssh,
+                            payload.vps.vps_path,
+                            payload.service_name,
+                            safe_target_id,
+                            env_file=env_for_compose,
+                        )
+                        return RollbackResponse(
+                            success=True,
+                            target_release_id=safe_target_id,
+                            message=(
+                                f"Rolled back Docker Compose stack '{payload.service_name}' "
+                                f"to release {safe_target_id}."
+                            ),
+                        )
                 await rollback_dockerfile_container(
                     ssh,
                     payload.service_name,
                     payload.app_port,
                     env_file=shared_env,
+                    shared_items=payload.shared_items or None,
+                    shared_dir=shared_dir,
                 )
                 return RollbackResponse(
                     success=True,
@@ -187,17 +236,31 @@ async def rollback_vps(payload: RollbackRequest, request: Request) -> RollbackRe
             else:
                 target_id = payload.target_release_id
 
-            await rollback_native_release(ssh, payload.vps.vps_path, target_id)
+            await rollback_native_release(
+                ssh,
+                payload.vps.vps_path,
+                target_id,
+                service_name=payload.service_name,
+            )
             return RollbackResponse(
                 success=True,
                 target_release_id=target_id,
-                message=f"Switched current symlink back to release {target_id}. Restart app process if needed.",
+                message=f"Switched current symlink back to release {target_id} (systemd restarted if configured).",
             )
     except HTTPException:
         raise
     except (FileNotFoundError, ValueError) as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=redactor.redact(str(exc)),
+        ) from exc
     except (HostKeyVerificationError, RemoteCommandError) as exc:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=redactor.redact(str(exc)),
+        ) from exc
     except Exception as exc:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=redactor.redact(str(exc)),
+        ) from exc

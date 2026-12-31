@@ -14,6 +14,7 @@ from app.core.config import AppSettings
 from app.core.constants import (
     COMPOSE_FILENAMES,
     DEPLOY_MODE_DOCKER,
+    ENV_FILENAME,
     JOB_STATUS_CANCELLED,
     JOB_STATUS_FAILED,
     JOB_STATUS_PENDING,
@@ -24,6 +25,7 @@ from app.core.constants import (
     LOG_LEVEL_SUCCESS,
     LOG_LEVEL_WARN,
     MAX_JOB_LOG_EVENTS,
+    MAX_JOBS_RETAINED,
     POSIX_ENV_FILE_MODE,
     POSIX_FILE_MODE,
     SOURCE_TYPE_GIT,
@@ -40,21 +42,27 @@ from app.core.constants import (
 )
 from app.core.logger import get_logger
 from app.core.redactor import SecretRedactor
-from app.core.security import parse_env_secrets, quote_arg
+from app.core.security import parse_env_secrets, quote_arg, validate_shared_relpath
 from app.infra.docker_ops import (
     deploy_docker_compose,
     deploy_dockerfile,
+    find_compose_file_in_dir,
     install_docker_if_missing,
     prune_docker_images,
+    rollback_dockerfile_container,
 )
 from app.infra.git_ops import clone_git_release
 from app.infra.known_hosts import KnownHostsManager
 from app.infra.native_ops import (
     cleanup_failed_release,
+    get_current_release_target,
     link_shared_items,
     prepare_native_directories,
     prune_old_releases,
+    restart_systemd_if_present,
     run_http_healthcheck,
+    start_native_service,
+    stop_native_pid_service,
     switch_current_symlink,
     write_shared_env,
 )
@@ -89,7 +97,35 @@ def _utc_now_iso() -> str:
 
 
 def _build_release_id() -> str:
-    return datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    return f"{stamp}_{uuid.uuid4().hex[:6]}"
+
+
+def _check_cancelled(runtime: _JobRuntime) -> None:
+    if runtime.cancel_event.is_set():
+        raise asyncio.CancelledError("Deploy cancelled by user.")
+
+
+async def _detect_remote_template_hints(ssh: AsyncSSHClient, release_dir: str) -> tuple[bool, str]:
+    """Detect whether requirements.txt exists and which Node package manager lockfile is present."""
+    req = posixpath.join(release_dir, "requirements.txt")
+    pnpm = posixpath.join(release_dir, "pnpm-lock.yaml")
+    yarn = posixpath.join(release_dir, "yarn.lock")
+    res = await ssh.run_command(
+        f"[ -f {quote_arg(req)} ] && echo REQ=1 || echo REQ=0; "
+        f"if [ -f {quote_arg(pnpm)} ]; then echo PM=pnpm; "
+        f"elif [ -f {quote_arg(yarn)} ]; then echo PM=yarn; "
+        "else echo PM=npm; fi",
+        check=False,
+    )
+    has_req = True
+    pkg_mgr = "npm"
+    for line in res.stdout.splitlines():
+        if line.strip() == "REQ=0":
+            has_req = False
+        elif line.strip().startswith("PM="):
+            pkg_mgr = line.strip().split("=", 1)[1]
+    return has_req, pkg_mgr
 
 
 class _JobRuntime:
@@ -185,9 +221,18 @@ class DeployService:
             steps=[StepProgress(key=k, label=lbl, status=STEP_STATUS_PENDING) for k, lbl in _PIPELINE_STEPS],
         )
         runtime = _JobRuntime(state, redactor)
+        self._evict_old_jobs()
         self._jobs[job_id] = runtime
         runtime.task = asyncio.create_task(self._run_pipeline(runtime, request, target_key))
         return state
+
+    def _evict_old_jobs(self) -> None:
+        if len(self._jobs) < MAX_JOBS_RETAINED:
+            return
+        finished_ids = [jid for jid, rt in self._jobs.items() if rt.state.finished_at]
+        overflow = len(self._jobs) - MAX_JOBS_RETAINED + 1
+        for jid in finished_ids[:overflow]:
+            self._jobs.pop(jid, None)
 
     async def cancel_deploy(self, job_id: str) -> DeployJobState | None:
         runtime = self._jobs.get(job_id)
@@ -209,7 +254,14 @@ class DeployService:
         cfg = request.deploy
         current_step = "precheck"
         release_dir_created: str | None = None
+        prev_release_dir: str | None = None
+        shared_dir_created: str | None = None
         switched_symlink = False
+        started_docker_compose = False
+        started_dockerfile = False
+        native_mode_used: str | None = None
+        can_use_systemd = False
+        env_file_for_docker: str | None = None
         adapter = DebianUbuntuAdapter()
 
         try:
@@ -227,6 +279,7 @@ class DeployService:
                 runtime.emit(LOG_LEVEL_INFO, current_step, f"Inspecting {vps.vps_host}:{vps.vps_port}...")
                 check = await inspect_vps(ssh, vps)
                 adapter = resolve_os_adapter(check.os_id, check.os_family) or DebianUbuntuAdapter()
+                can_use_systemd = check.is_root or check.sudo_nopasswd or bool(vps.sudo_password)
                 state.warnings.extend(check.warnings)
                 for w in check.warnings:
                     runtime.emit(LOG_LEVEL_WARN, current_step, w)
@@ -252,6 +305,7 @@ class DeployService:
                         # Group membership changes only take effect in a new SSH session.
                         await ssh.reconnect()
                 runtime.set_step(current_step, STEP_STATUS_SUCCESS)
+                _check_cancelled(runtime)
 
                 # Step 2: Package local folder (or skip for Git source)
                 current_step = "package"
@@ -263,6 +317,18 @@ class DeployService:
                         runtime.set_step(current_step, STEP_STATUS_RUNNING)
                         source_to_pack = cfg.local_path
                         if cfg.local_build_enabled and cfg.build_command.strip():
+                            has_override = bool(
+                                cfg.local_build_output_dir and cfg.local_build_output_dir.strip()
+                            )
+                            if (
+                                cfg.stack_id not in {STACK_STATIC, STACK_VITE_SPA}
+                                and not has_override
+                            ):
+                                raise ValueError(
+                                    "Local static build only supports static/Vite SPA stacks "
+                                    "(or provide local_build_output_dir). For Next.js/backend apps, "
+                                    "disable local build and use Docker or VPS build with swap."
+                                )
                             built_dir = await run_local_static_build(
                                 cfg.local_path,
                                 cfg.build_command,
@@ -283,9 +349,12 @@ class DeployService:
                         )
                         runtime.set_step(current_step, STEP_STATUS_SUCCESS)
 
+                    _check_cancelled(runtime)
+
                     # Step 3: Prepare releases/ & shared/
                     current_step = "prepare"
                     runtime.set_step(current_step, STEP_STATUS_RUNNING)
+                    prev_release_dir = await get_current_release_target(ssh, vps.vps_path)
                     paths = await prepare_native_directories(
                         ssh,
                         vps.vps_path,
@@ -295,7 +364,10 @@ class DeployService:
                         on_log=lambda line: runtime.emit(LOG_LEVEL_INFO, current_step, line),
                     )
                     release_dir_created = paths["release_dir"]
+                    shared_dir_created = paths["shared_dir"]
                     runtime.set_step(current_step, STEP_STATUS_SUCCESS)
+
+                    _check_cancelled(runtime)
 
                     # Step 4: Upload archive OR Git clone
                     current_step = "upload"
@@ -331,18 +403,16 @@ class DeployService:
                         )
                     runtime.set_step(current_step, STEP_STATUS_SUCCESS)
 
-                if runtime.cancel_event.is_set():
-                    raise asyncio.CancelledError("Deploy cancelled after upload.")
+                _check_cancelled(runtime)
 
                 # Step 5: Write shared/.env (chmod 600) & link shared items
                 current_step = "env"
                 runtime.set_step(current_step, STEP_STATUS_RUNNING)
-                env_file_for_docker: str | None = None
                 if cfg.env_content.strip():
                     await write_shared_env(ssh, paths["shared_env"], cfg.env_content)
                     runtime.emit(LOG_LEVEL_INFO, current_step, "Wrote shared/.env (mode 0600, values redacted).")
                     env_file_for_docker = paths["shared_env"]
-                elif ".env" in cfg.shared_items:
+                elif ENV_FILENAME in cfg.shared_items:
                     env_file_for_docker = paths["shared_env"]
                 await link_shared_items(
                     ssh,
@@ -355,64 +425,114 @@ class DeployService:
                 )
                 runtime.set_step(current_step, STEP_STATUS_SUCCESS)
 
+                _check_cancelled(runtime)
+
                 # Step 6: Build & start (including optional generated Dockerfile/compose.yaml)
                 current_step = "build_start"
                 runtime.set_step(current_step, STEP_STATUS_RUNNING)
                 if cfg.deploy_mode == DEPLOY_MODE_DOCKER:
                     compose_name = cfg.compose_file or COMPOSE_FILENAMES[0]
                     if cfg.generate_docker_templates:
-                        df_content = cfg.custom_dockerfile or generate_dockerfile(
-                            cfg.stack_id, cfg.app_port, cfg.build_command, cfg.start_command
-                        )
-                        cp_content = cfg.custom_compose or generate_compose_yaml(
-                            cfg.service_name,
-                            cfg.app_port,
-                            cfg.shared_items,
-                            vps_shared_dir="../../shared",
-                            container_port=80 if cfg.stack_id in {STACK_STATIC, STACK_VITE_SPA} else cfg.app_port,
-                            bind_loopback=True,
-                        )
-                        await ssh.upload_bytes(
-                            df_content.encode("utf-8"),
-                            posixpath.join(paths["release_dir"], "Dockerfile"),
-                            mode=POSIX_FILE_MODE,
-                        )
-                        await ssh.upload_bytes(
-                            cp_content.encode("utf-8"),
-                            posixpath.join(paths["release_dir"], compose_name),
-                            mode=POSIX_FILE_MODE,
-                        )
-                        runtime.emit(
-                            LOG_LEVEL_INFO,
-                            current_step,
-                            f"Uploaded generated Dockerfile & {compose_name} (127.0.0.1 loopback binding).",
-                        )
+                        has_req, pkg_mgr = await _detect_remote_template_hints(ssh, paths["release_dir"])
+                        if cfg.extra_dockerfiles:
+                            for rel_df, df_body in cfg.extra_dockerfiles.items():
+                                safe_rel_df = validate_shared_relpath(rel_df)
+                                remote_df = posixpath.join(paths["release_dir"], safe_rel_df)
+                                await ssh.run_command(
+                                    f"mkdir -p {quote_arg(posixpath.dirname(remote_df))}",
+                                    cancel_event=runtime.cancel_event,
+                                    check=True,
+                                )
+                                await ssh.upload_bytes(
+                                    df_body.encode("utf-8"),
+                                    remote_df,
+                                    mode=POSIX_FILE_MODE,
+                                )
+                            cp_content = cfg.custom_compose or generate_compose_yaml(
+                                cfg.service_name,
+                                cfg.app_port,
+                                cfg.shared_items,
+                                vps_shared_dir="../../shared",
+                                container_port=80 if cfg.stack_id in {STACK_STATIC, STACK_VITE_SPA} else cfg.app_port,
+                                bind_loopback=True,
+                                include_env_file=bool(env_file_for_docker),
+                            )
+                            await ssh.upload_bytes(
+                                cp_content.encode("utf-8"),
+                                posixpath.join(paths["release_dir"], compose_name),
+                                mode=POSIX_FILE_MODE,
+                            )
+                            runtime.emit(
+                                LOG_LEVEL_INFO,
+                                current_step,
+                                f"Uploaded {len(cfg.extra_dockerfiles)} monorepo Dockerfile(s) & {compose_name}.",
+                            )
+                        else:
+                            df_content = cfg.custom_dockerfile or generate_dockerfile(
+                                cfg.stack_id,
+                                cfg.app_port,
+                                cfg.build_command,
+                                cfg.start_command,
+                                has_requirements_txt=has_req,
+                                package_manager=pkg_mgr,
+                            )
+                            cp_content = cfg.custom_compose or generate_compose_yaml(
+                                cfg.service_name,
+                                cfg.app_port,
+                                cfg.shared_items,
+                                vps_shared_dir="../../shared",
+                                container_port=80 if cfg.stack_id in {STACK_STATIC, STACK_VITE_SPA} else cfg.app_port,
+                                bind_loopback=True,
+                                include_env_file=bool(env_file_for_docker),
+                            )
+                            await ssh.upload_bytes(
+                                df_content.encode("utf-8"),
+                                posixpath.join(paths["release_dir"], "Dockerfile"),
+                                mode=POSIX_FILE_MODE,
+                            )
+                            await ssh.upload_bytes(
+                                cp_content.encode("utf-8"),
+                                posixpath.join(paths["release_dir"], compose_name),
+                                mode=POSIX_FILE_MODE,
+                            )
+                            runtime.emit(
+                                LOG_LEVEL_INFO,
+                                current_step,
+                                f"Uploaded generated Dockerfile & {compose_name} (127.0.0.1 loopback binding).",
+                            )
+                        started_docker_compose = True
                         await deploy_docker_compose(
                             ssh,
                             paths["release_dir"],
                             compose_name,
                             env_file_for_docker,
+                            project_name=cfg.service_name,
                             cancel_event=runtime.cancel_event,
                             on_log=lambda line: runtime.emit(LOG_LEVEL_INFO, current_step, line),
                         )
                     elif cfg.stack_id == STACK_DOCKER_COMPOSE or (
                         cfg.compose_file and cfg.compose_file in COMPOSE_FILENAMES
                     ):
+                        started_docker_compose = True
                         await deploy_docker_compose(
                             ssh,
                             paths["release_dir"],
                             compose_name,
                             env_file_for_docker,
+                            project_name=cfg.service_name,
                             cancel_event=runtime.cancel_event,
                             on_log=lambda line: runtime.emit(LOG_LEVEL_INFO, current_step, line),
                         )
                     elif cfg.stack_id == STACK_DOCKERFILE:
+                        started_dockerfile = True
                         await deploy_dockerfile(
                             ssh,
                             paths["release_dir"],
                             cfg.service_name,
                             cfg.app_port,
                             env_file_for_docker,
+                            shared_items=cfg.shared_items,
+                            shared_dir=paths["shared_dir"],
                             cancel_event=runtime.cancel_event,
                             on_log=lambda line: runtime.emit(LOG_LEVEL_INFO, current_step, line),
                         )
@@ -420,13 +540,6 @@ class DeployService:
                         raise RuntimeError(
                             "Docker mode requires an existing compose.yaml/Dockerfile or enable 'Tự sinh Dockerfile/compose.yaml'."
                         )
-                    await switch_current_symlink(
-                        ssh,
-                        paths["release_dir"],
-                        paths["current_link"],
-                        cancel_event=runtime.cancel_event,
-                    )
-                    switched_symlink = True
                 else:
                     if not cfg.local_build_enabled:
                         if cfg.install_command.strip():
@@ -438,6 +551,7 @@ class DeployService:
                                 cancel_event=runtime.cancel_event,
                                 check=True,
                             )
+                            _check_cancelled(runtime)
                         if cfg.build_command.strip():
                             runtime.emit(LOG_LEVEL_INFO, current_step, "Running build command...")
                             await ssh.run_command(
@@ -447,6 +561,7 @@ class DeployService:
                                 cancel_event=runtime.cancel_event,
                                 check=True,
                             )
+                            _check_cancelled(runtime)
                     await switch_current_symlink(
                         ssh,
                         paths["release_dir"],
@@ -456,24 +571,30 @@ class DeployService:
                     switched_symlink = True
                     if cfg.start_command.strip() and cfg.stack_id not in {STACK_STATIC, STACK_VITE_SPA}:
                         runtime.emit(LOG_LEVEL_INFO, current_step, "Starting application process...")
-                        log_file = posixpath.join(paths["shared_dir"], "logs", f"{cfg.service_name}.log")
-                        start_cmd = (
-                            f"mkdir -p {quote_arg(posixpath.dirname(log_file))} && "
-                            f"cd {quote_arg(paths['current_link'])} && "
-                            f"nohup bash -lc {quote_arg(cfg.start_command)} >> {quote_arg(log_file)} 2>&1 < /dev/null &"
-                        )
-                        await ssh.run_command(
-                            start_cmd,
-                            on_stdout=lambda line: runtime.emit(LOG_LEVEL_INFO, current_step, line),
-                            on_stderr=lambda line: runtime.emit(LOG_LEVEL_WARN, current_step, line),
+                        native_mode_used = await start_native_service(
+                            ssh,
+                            vps_path=vps.vps_path,
+                            vps_user=vps.vps_user,
+                            service_name=cfg.service_name,
+                            start_command=cfg.start_command,
+                            shared_dir=paths["shared_dir"],
+                            shared_env_path=paths["shared_env"],
+                            current_link=paths["current_link"],
+                            can_use_systemd=can_use_systemd,
                             cancel_event=runtime.cancel_event,
-                            check=True,
+                            on_log=lambda line: runtime.emit(LOG_LEVEL_INFO, current_step, line),
                         )
                 runtime.set_step(current_step, STEP_STATUS_SUCCESS)
 
-                # Step 7: Healthcheck
+                _check_cancelled(runtime)
+
+                # Step 7: Healthcheck (run for Docker static/SPA containers as well)
                 current_step = "healthcheck"
-                if cfg.healthcheck_enabled and cfg.stack_id not in {STACK_STATIC, STACK_VITE_SPA}:
+                should_healthcheck = cfg.healthcheck_enabled and (
+                    cfg.deploy_mode == DEPLOY_MODE_DOCKER
+                    or cfg.stack_id not in {STACK_STATIC, STACK_VITE_SPA}
+                )
+                if should_healthcheck:
                     runtime.set_step(current_step, STEP_STATUS_RUNNING)
                     healthy = await run_http_healthcheck(
                         ssh,
@@ -481,9 +602,11 @@ class DeployService:
                         cfg.healthcheck_path,
                         timeout_seconds=self._settings.healthcheck_timeout_seconds,
                         interval_seconds=self._settings.healthcheck_interval_seconds,
+                        adapter=adapter,
                         cancel_event=runtime.cancel_event,
                         on_log=lambda line: runtime.emit(LOG_LEVEL_INFO, current_step, line),
                     )
+                    _check_cancelled(runtime)
                     if not healthy:
                         raise RuntimeError(
                             f"Healthcheck failed on 127.0.0.1:{cfg.app_port}{cfg.healthcheck_path}."
@@ -492,11 +615,25 @@ class DeployService:
                 else:
                     runtime.set_step(current_step, STEP_STATUS_SKIPPED, "Disabled or static site")
 
+                _check_cancelled(runtime)
+
+                # In Docker mode, promote current symlink only after healthcheck passes.
+                if cfg.deploy_mode == DEPLOY_MODE_DOCKER and not switched_symlink:
+                    await switch_current_symlink(
+                        ssh,
+                        paths["release_dir"],
+                        paths["current_link"],
+                        cancel_event=runtime.cancel_event,
+                    )
+                    switched_symlink = True
+
                 # Step 8: Idempotent Nginx reverse proxy & optional Certbot SSL
                 current_step = "nginx_ssl"
                 if cfg.nginx_enabled and cfg.domain:
                     runtime.set_step(current_step, STEP_STATUS_RUNNING)
-                    is_static = cfg.stack_id in {STACK_STATIC, STACK_VITE_SPA}
+                    is_static = (cfg.deploy_mode != DEPLOY_MODE_DOCKER) and (
+                        cfg.stack_id in {STACK_STATIC, STACK_VITE_SPA}
+                    )
                     static_root = (
                         paths["current_link"]
                         if (cfg.local_build_enabled or cfg.stack_id == STACK_STATIC)
@@ -512,6 +649,7 @@ class DeployService:
                         cancel_event=runtime.cancel_event,
                         on_log=lambda line: runtime.emit(LOG_LEVEL_INFO, current_step, line),
                     )
+                    _check_cancelled(runtime)
                     if cfg.ssl_enabled and cfg.ssl_email and not preserved_ssl:
                         await issue_certbot_ssl(
                             ssh,
@@ -524,6 +662,8 @@ class DeployService:
                     runtime.set_step(current_step, STEP_STATUS_SUCCESS)
                 else:
                     runtime.set_step(current_step, STEP_STATUS_SKIPPED, "Disabled")
+
+                _check_cancelled(runtime)
 
                 # Step 9: Retention / Pruning
                 current_step = "prune"
@@ -555,7 +695,19 @@ class DeployService:
             state.status = JOB_STATUS_CANCELLED
             state.error = "Deploy was cancelled by user."
             runtime.emit(LOG_LEVEL_WARN, current_step, state.error)
-            await self._try_cleanup_incomplete(vps, release_dir_created, switched_symlink, runtime)
+            await self._try_rollback_and_cleanup(
+                vps,
+                cfg,
+                release_dir_created,
+                prev_release_dir,
+                shared_dir_created,
+                env_file_for_docker,
+                switched_symlink,
+                started_docker_compose,
+                started_dockerfile,
+                native_mode_used,
+                runtime,
+            )
         except HostKeyVerificationError as exc:
             runtime.set_step(current_step, STEP_STATUS_FAILED, exc.info.message)
             state.status = JOB_STATUS_FAILED
@@ -573,7 +725,19 @@ class DeployService:
                 state.status = JOB_STATUS_FAILED
                 state.error = msg
                 runtime.emit(LOG_LEVEL_ERROR, current_step, msg)
-            await self._try_cleanup_incomplete(vps, release_dir_created, switched_symlink, runtime)
+            await self._try_rollback_and_cleanup(
+                vps,
+                cfg,
+                release_dir_created,
+                prev_release_dir,
+                shared_dir_created,
+                env_file_for_docker,
+                switched_symlink,
+                started_docker_compose,
+                started_dockerfile,
+                native_mode_used,
+                runtime,
+            )
         except Exception as exc:  # pragma: no cover - defensive boundary
             logger.exception("Unexpected error during deploy job %s", state.job_id)
             safe_msg = "Unexpected internal deploy error. Check local server logs."
@@ -596,14 +760,21 @@ class DeployService:
                     logger.warning("Failed to persist deploy history for job %s", state.job_id)
             await self._locks.release(target_key, state.job_id)
 
-    async def _try_cleanup_incomplete(
+    async def _try_rollback_and_cleanup(
         self,
         vps: object,
+        cfg: object,
         release_dir: str | None,
+        prev_release_dir: str | None,
+        shared_dir: str | None,
+        env_file_for_docker: str | None,
         switched_symlink: bool,
+        started_docker_compose: bool,
+        started_dockerfile: bool,
+        native_mode_used: str | None,
         runtime: _JobRuntime,
     ) -> None:
-        if not release_dir or switched_symlink:
+        if not release_dir and not prev_release_dir:
             return
         try:
             async with AsyncSSHClient(
@@ -612,10 +783,68 @@ class DeployService:
                 redactor=runtime.redactor,
                 connect_timeout=self._settings.ssh_connect_timeout_seconds,
             ) as ssh:
-                await cleanup_failed_release(ssh, vps.vps_path, release_dir)  # type: ignore[attr-defined]
-                runtime.emit(LOG_LEVEL_INFO, "cleanup", f"Removed incomplete release directory {release_dir}.")
+                rolled_back = False
+                current_link = posixpath.join(vps.vps_path, "current")  # type: ignore[attr-defined]
+                if switched_symlink and prev_release_dir and prev_release_dir != release_dir:
+                    if native_mode_used == "pidfile" and shared_dir:
+                        await stop_native_pid_service(ssh, shared_dir, cfg.service_name)  # type: ignore[attr-defined]
+                    await switch_current_symlink(ssh, prev_release_dir, current_link)
+                    rolled_back = True
+                    if native_mode_used == "systemd":
+                        await restart_systemd_if_present(
+                            ssh,
+                            cfg.service_name,  # type: ignore[attr-defined]
+                            on_log=lambda line: runtime.emit(LOG_LEVEL_WARN, "rollback", line),
+                        )
+                    runtime.emit(
+                        LOG_LEVEL_WARN,
+                        "rollback",
+                        f"Auto-rolled back current symlink to previous release {prev_release_dir}.",
+                    )
+
+                if started_docker_compose and prev_release_dir and prev_release_dir != release_dir:
+                    prev_compose = await find_compose_file_in_dir(ssh, prev_release_dir)
+                    if prev_compose:
+                        await deploy_docker_compose(
+                            ssh,
+                            prev_release_dir,
+                            prev_compose,
+                            env_file_for_docker,
+                            project_name=cfg.service_name,  # type: ignore[attr-defined]
+                        )
+                        rolled_back = True
+                        runtime.emit(
+                            LOG_LEVEL_WARN,
+                            "rollback",
+                            f"Auto-rolled back Docker Compose stack to {prev_release_dir}.",
+                        )
+                elif started_dockerfile:
+                    await rollback_dockerfile_container(
+                        ssh,
+                        cfg.service_name,  # type: ignore[attr-defined]
+                        cfg.app_port,  # type: ignore[attr-defined]
+                        env_file=env_file_for_docker,
+                        shared_items=cfg.shared_items,  # type: ignore[attr-defined]
+                        shared_dir=shared_dir,
+                    )
+                    rolled_back = True
+                    runtime.emit(
+                        LOG_LEVEL_WARN,
+                        "rollback",
+                        f"Auto-rolled back Docker container '{cfg.service_name}' to ':prev'.",  # type: ignore[attr-defined]
+                    )
+
+                # Never delete a release directory whose Compose containers may still reference it.
+                if release_dir and (rolled_back or (not switched_symlink and not started_docker_compose)):
+                    if not (started_docker_compose and not rolled_back):
+                        await cleanup_failed_release(ssh, vps.vps_path, release_dir)  # type: ignore[attr-defined]
+                        runtime.emit(
+                            LOG_LEVEL_INFO,
+                            "cleanup",
+                            f"Removed incomplete release directory {release_dir}.",
+                        )
         except Exception:
-            runtime.emit(LOG_LEVEL_WARN, "cleanup", "Could not clean up incomplete release directory.")
+            runtime.emit(LOG_LEVEL_WARN, "cleanup", "Could not finish auto-rollback/cleanup on VPS.")
 
 
 __all__ = ["DeployLockConflictError", "DeployService"]

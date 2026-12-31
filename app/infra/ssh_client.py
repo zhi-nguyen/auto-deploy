@@ -197,6 +197,11 @@ class AsyncSSHClient:
         if proc is None:
             return
         try:
+            if getattr(proc, "_term_type", None) and proc.stdin is not None:
+                proc.stdin.write("\x03")
+        except (OSError, asyncssh.Error):
+            pass
+        try:
             proc.send_signal("INT")
         except (OSError, asyncssh.Error):
             pass
@@ -218,6 +223,10 @@ class AsyncSSHClient:
             proc.kill()
         except (OSError, asyncssh.Error):
             pass
+        try:
+            proc.close()
+        except (OSError, asyncssh.Error):
+            pass
 
     async def run_command(
         self,
@@ -232,6 +241,11 @@ class AsyncSSHClient:
         check: bool = False,
     ) -> CommandResult:
         """Execute a remote command with line-buffered log redaction and cancel support."""
+        if cancel_event is not None and cancel_event.is_set():
+            if check:
+                raise asyncio.CancelledError("Deploy cancelled before executing command.")
+            return CommandResult(exit_status=-1, stdout="", stderr="", cancelled=True)
+
         conn = self._require_conn()
         actual_command = command
         stdin_payload: str | None = None
@@ -321,6 +335,8 @@ class AsyncSSHClient:
             stderr="\n".join(stderr_lines),
             cancelled=cancelled,
         )
+        if check and cancelled:
+            raise asyncio.CancelledError("Remote command cancelled by user.")
         if check and not cancelled and exit_status != 0:
             raise RemoteCommandError(exit_status, result.stderr or result.stdout)
         return result

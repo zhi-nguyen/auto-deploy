@@ -10,6 +10,7 @@
   let lastPollMs = 0;
   let savedProfiles = [];
   let monorepoResult = null;
+  let monorepoDockerfiles = {};
 
   function setStatus(text, kind = "") {
     const pill = $("global-status");
@@ -106,6 +107,7 @@
       generate_docker_templates: generateTemplates,
       custom_dockerfile: generateTemplates ? ($("custom-dockerfile").value || null) : null,
       custom_compose: generateTemplates ? ($("custom-compose").value || null) : null,
+      extra_dockerfiles: generateTemplates ? monorepoDockerfiles : {},
       nginx_enabled: $("nginx-enabled").checked,
       domain: $("domain").value.trim() || null,
       ssl_enabled: $("ssl-enabled").checked,
@@ -113,6 +115,7 @@
       prune_enabled: $("prune-enabled").checked,
       prune_docker_images: $("prune-docker-images").checked,
       local_build_enabled: $("local-build-enabled").checked,
+      local_build_output_dir: $("local-build-output-dir").value.trim() || null,
     };
   }
 
@@ -131,6 +134,11 @@
   function syncDeployModeUI() {
     const isDocker = getCheckedVal("deploy-mode") === "docker";
     $("docker-options-group").classList.toggle("hidden", !isDocker);
+    const stackId = $("stack-id").value;
+    if (isDocker && (stackId === "static" || stackId === "vite_spa") && Number($("app-port").value) === 80) {
+      $("app-port").value = 8080;
+      appendLog("INFO", "ui", "Đã tự đổi App Port sang 8080 cho Docker static/SPA để tránh đụng port 80 của Nginx.");
+    }
   }
 
   function renderVpsResult(res) {
@@ -328,6 +336,7 @@
           is_static: cfg.stack_id === "static" || cfg.stack_id === "vite_spa",
         }),
       });
+      monorepoDockerfiles = {};
       $("custom-dockerfile").value = res.dockerfile;
       $("custom-compose").value = res.compose_yaml;
       $("generate-docker-templates").checked = true;
@@ -392,6 +401,7 @@
           mode,
           service_name: $("service-name").value.trim() || "app",
           app_port: Number($("app-port").value || 8000),
+          shared_items: $("shared-items").value.split(",").map((s) => s.trim()).filter(Boolean),
         }),
       });
       appendLog("SUCCESS", "rollback", res.message);
@@ -513,8 +523,14 @@
     if (p.domain) $("domain").value = p.domain;
     const secrets = await apiFetch(`/api/profiles/${id}/secrets`).catch(() => null);
     if (secrets && secrets.keyring_available) {
-      if (secrets.ssh_passphrase) $("ssh-passphrase").value = secrets.ssh_passphrase;
-      if (secrets.sudo_password) $("sudo-password").value = secrets.sudo_password;
+      if (secrets.ssh_passphrase) {
+        $("ssh-passphrase").value = secrets.ssh_passphrase;
+        $("ssh-passphrase-alt").value = secrets.ssh_passphrase;
+      }
+      if (secrets.sudo_password) {
+        $("sudo-password").value = secrets.sudo_password;
+        $("sudo-password-alt").value = secrets.sudo_password;
+      }
       if (secrets.git_token) $("git-token").value = secrets.git_token;
     }
     appendLog("INFO", "profile", `Đã nạp profile '${p.name}'.`);
@@ -526,6 +542,9 @@
       appendLog("WARN", "profile", "Nhập tên profile trước khi lưu.");
       return;
     }
+    const isPath = getCheckedVal("key-mode") === "path";
+    const activePassphrase = isPath ? $("ssh-passphrase").value : $("ssh-passphrase-alt").value;
+    const activeSudo = isPath ? $("sudo-password").value : $("sudo-password-alt").value;
     try {
       const saved = await apiFetch("/api/profiles", {
         method: "POST",
@@ -540,8 +559,8 @@
           service_name: $("service-name").value.trim() || "app",
           domain: $("domain").value.trim() || null,
           save_secrets_to_keyring: true,
-          ssh_passphrase: $("ssh-passphrase").value || $("ssh-passphrase-alt").value || null,
-          sudo_password: $("sudo-password").value || $("sudo-password-alt").value || null,
+          ssh_passphrase: activePassphrase || null,
+          sudo_password: activeSudo || null,
           git_token: $("git-token").value || null,
         }),
       });
@@ -611,6 +630,8 @@
           bind_loopback: true,
         }),
       });
+      monorepoDockerfiles = res.dockerfiles || {};
+      $("custom-dockerfile").value = "";
       $("custom-compose").value = res.compose_yaml;
       $("generate-docker-templates").checked = true;
       const dockerRadio = document.querySelector('input[name="deploy-mode"][value="docker"]');
@@ -618,7 +639,11 @@
       syncDeployModeUI();
       const details = document.querySelector(".accordion");
       if (details) details.open = true;
-      appendLog("SUCCESS", "monorepo", "Đã sinh compose.yaml đa service (bind 127.0.0.1).");
+      appendLog(
+        "SUCCESS",
+        "monorepo",
+        `Đã sinh compose.yaml đa service và ${Object.keys(monorepoDockerfiles).length} Dockerfile con (bind 127.0.0.1).`
+      );
     } catch (err) {
       appendLog("ERROR", "monorepo", err.message);
     }

@@ -142,10 +142,16 @@
           <button type="button" class="btn btn-outline align-end" id="btn-browse-folder">Browse Folder</button>
         </div>
         <p class="hint" id="folder-hint">Hỗ trợ nhập đường dẫn trực tiếp hoặc mở hộp thoại native Windows (tkinter subprocess).</p>
-        <label class="check-row">
-          <input type="checkbox" id="local-build-enabled" />
-          <span>Build SPA/Static ở máy local trước khi upload (giảm OOM trên VPS RAM thấp)</span>
-        </label>
+        <div class="grid grid-2">
+          <label class="check-row">
+            <input type="checkbox" id="local-build-enabled" />
+            <span>Build SPA/Static ở máy local trước khi upload (giảm OOM trên VPS RAM thấp)</span>
+          </label>
+          <label class="field">
+            <span>Thư mục output local build (tùy chọn)</span>
+            <input type="text" id="local-build-output-dir" placeholder="dist / build / out" autocomplete="off" />
+          </label>
+        </div>
       </div>
 
       <div id="source-git-group" class="hidden">

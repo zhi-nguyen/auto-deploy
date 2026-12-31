@@ -41,16 +41,18 @@ def _parse_ufw(raw: str) -> UfwStatus:
     if "__UFW_NOT_INSTALLED__" in raw:
         return UfwStatus(installed=False, active=False, raw_summary="firewall not installed")
     lower = raw.lower()
-    # Support both ufw and firewalld outputs.
-    if "running" in lower and ("http" in lower or "https" in lower or "80/tcp" in lower or "443/tcp" in lower):
+    # Support both ufw and firewalld outputs (use token matching so 'http' never matches 'https').
+    lines = [ln.strip() for ln in lower.splitlines() if ln.strip()]
+    if lines and lines[0] == "running":
+        tokens = set(lower.split())
         return UfwStatus(
             installed=True,
             active=True,
-            allows_80=("http" in lower or "80/tcp" in lower),
-            allows_443=("https" in lower or "443/tcp" in lower),
+            allows_80=("http" in tokens or "80/tcp" in tokens or "80" in tokens),
+            allows_443=("https" in tokens or "443/tcp" in tokens or "443" in tokens),
             raw_summary="firewalld: running",
         )
-    active = "status: active" in lower or lower.startswith("running")
+    active = "status: active" in lower
     allows_80 = bool(re.search(r"\b(80/tcp|80|http|nginx full|nginx http)\b.*allow", lower))
     allows_443 = bool(re.search(r"\b(443/tcp|443|https|nginx full|nginx https)\b.*allow", lower))
     summary_line = raw.splitlines()[0].strip() if raw.splitlines() else ""
@@ -151,14 +153,23 @@ async def inspect_vps(ssh: AsyncSSHClient, config: VPSConfig) -> ConnectionCheck
     tools_cmd = (
         "for t in git docker nginx certbot node python3 pm2 systemctl; do "
         "if command -v $t >/dev/null 2>&1; then "
-        "v=$($t --version 2>&1 | head -n 1); echo \"$t=$v\"; "
+        "if [ \"$t\" = \"nginx\" ]; then v=$(nginx -v 2>&1 | head -n 1); "
+        "else v=$($t --version 2>&1 | head -n 1); fi; echo \"$t=$v\"; "
         "else echo \"$t=\"; fi; done; "
         "if docker compose version >/dev/null 2>&1; then "
         "echo \"docker_compose=$(docker compose version 2>&1 | head -n 1)\"; "
-        "else echo \"docker_compose=\"; fi"
+        "else echo \"docker_compose=\"; fi; "
+        "if command -v docker >/dev/null 2>&1; then "
+        "(docker info >/dev/null 2>&1 && echo \"docker_access=1\" || echo \"docker_access=0\"); "
+        "else echo \"docker_access=\"; fi"
     )
     tools_res = await ssh.run_command(tools_cmd)
     td = _parse_kv_output(tools_res.stdout)
+    if td.get("docker") and not is_root and td.get("docker_access") == "0":
+        warnings.append(
+            f"Docker is installed, but user '{config.vps_user}' cannot access docker.sock "
+            "(not in the 'docker' group or daemon is stopped)."
+        )
     tools = ToolAvailability(
         git=td.get("git") or None,
         docker=td.get("docker") or None,

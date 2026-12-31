@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 
 from app.core.constants import (
+    DEFAULT_DOCKER_STATIC_HOST_PORT,
+    DEFAULT_PORT_STATIC,
     MONOREPO_CANDIDATE_DIRS,
     STACK_CUSTOM,
     STACK_STATIC,
@@ -102,11 +104,16 @@ def generate_monorepo_compose(request: MonorepoComposeRequest) -> MonorepoCompos
 
     for svc in request.services:
         safe_name = validate_service_name(svc.name)
-        port = svc.stack.app_port
+        is_static = svc.stack.stack_id in {STACK_STATIC, STACK_VITE_SPA}
+        port = (
+            DEFAULT_DOCKER_STATIC_HOST_PORT
+            if is_static and svc.stack.app_port == DEFAULT_PORT_STATIC and request.bind_loopback
+            else svc.stack.app_port
+        )
         while port in used_ports:
             port += 1
         used_ports.add(port)
-        container_port = 80 if svc.stack.stack_id in {STACK_STATIC, STACK_VITE_SPA} else svc.stack.app_port
+        container_port = DEFAULT_PORT_STATIC if is_static else svc.stack.app_port
         host_prefix = "127.0.0.1:" if request.bind_loopback else ""
 
         lines.extend(
@@ -114,25 +121,32 @@ def generate_monorepo_compose(request: MonorepoComposeRequest) -> MonorepoCompos
                 f"  {safe_name}:",
                 "    build:",
                 f"      context: ./{svc.relative_path}",
-                f"    container_name: {safe_name}",
                 "    restart: unless-stopped",
                 "    env_file:",
-                "      - ./shared/.env",
+                "      - ../../shared/.env",
                 "    ports:",
                 f'      - "{host_prefix}{port}:{container_port}"',
             ]
         )
-        if depends_addons and svc.stack.stack_id not in {STACK_STATIC, STACK_VITE_SPA}:
+        if depends_addons and not is_static:
             lines.append("    depends_on:")
             for addon in depends_addons:
                 lines.append(f"      - {addon}")
         lines.append("    networks:\n      - app_net")
 
+        has_req = "requirements.txt" in svc.stack.markers_found or not svc.stack.markers_found
+        pm = "npm"
+        if svc.stack.install_command.startswith("pnpm"):
+            pm = "pnpm"
+        elif svc.stack.install_command.startswith("yarn"):
+            pm = "yarn"
         dockerfiles[f"{svc.relative_path}/Dockerfile"] = generate_dockerfile(
             svc.stack.stack_id,
             container_port,
             svc.stack.build_command,
             svc.stack.start_command,
+            has_requirements_txt=has_req,
+            package_manager=pm,
         )
 
     volumes: list[str] = []
