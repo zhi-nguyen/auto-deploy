@@ -7,6 +7,7 @@
   let activeSocket = null;
   let pendingTofu = null;
   let detectedComposeFile = null;
+  let lastPollMs = 0;
 
   function setStatus(text, kind = "") {
     const pill = $("global-status");
@@ -50,16 +51,12 @@
     return data;
   }
 
-  function getKeyMode() {
-    return document.querySelector('input[name="key-mode"]:checked').value;
-  }
-
-  function getDeployMode() {
-    return document.querySelector('input[name="deploy-mode"]:checked').value;
+  function getCheckedVal(name) {
+    return document.querySelector(`input[name="${name}"]:checked`).value;
   }
 
   function readVpsConfig() {
-    const keyMode = getKeyMode();
+    const keyMode = getCheckedVal("key-mode");
     const cfg = {
       vps_host: $("vps-host").value.trim(),
       vps_user: $("vps-user").value.trim(),
@@ -78,15 +75,60 @@
     return cfg;
   }
 
+  function readDeployConfig() {
+    const sharedItems = $("shared-items").value
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const generateTemplates = $("generate-docker-templates").checked;
+    return {
+      source_type: getCheckedVal("source-type"),
+      local_path: $("local-path").value.trim(),
+      git_repo_url: $("git-repo-url").value.trim() || null,
+      git_branch: $("git-branch").value.trim() || "main",
+      git_token: $("git-token").value || null,
+      git_deploy_key_content: $("git-deploy-key").value || null,
+      deploy_mode: getCheckedVal("deploy-mode"),
+      stack_id: $("stack-id").value,
+      service_name: $("service-name").value.trim() || "app",
+      compose_file: $("compose-file").value.trim() || detectedComposeFile || null,
+      install_command: $("install-cmd").value,
+      build_command: $("build-cmd").value,
+      start_command: $("start-cmd").value,
+      app_port: Number($("app-port").value || 8000),
+      healthcheck_path: $("healthcheck-path").value.trim() || "/",
+      healthcheck_enabled: $("healthcheck-enabled").checked,
+      env_content: $("env-content").value,
+      shared_items: sharedItems,
+      auto_install_docker: $("auto-install-docker").checked,
+      generate_docker_templates: generateTemplates,
+      custom_dockerfile: generateTemplates ? ($("custom-dockerfile").value || null) : null,
+      custom_compose: generateTemplates ? ($("custom-compose").value || null) : null,
+      nginx_enabled: $("nginx-enabled").checked,
+      domain: $("domain").value.trim() || null,
+      ssl_enabled: $("ssl-enabled").checked,
+      ssl_email: $("ssl-email").value.trim() || null,
+      prune_enabled: $("prune-enabled").checked,
+      prune_docker_images: $("prune-docker-images").checked,
+      local_build_enabled: $("local-build-enabled").checked,
+    };
+  }
+
   function syncKeyModeUI() {
-    const isPath = getKeyMode() === "path";
+    const isPath = getCheckedVal("key-mode") === "path";
     $("key-path-group").classList.toggle("hidden", !isPath);
     $("key-content-group").classList.toggle("hidden", isPath);
   }
 
+  function syncSourceUI() {
+    const isLocal = getCheckedVal("source-type") === "local";
+    $("source-local-group").classList.toggle("hidden", !isLocal);
+    $("source-git-group").classList.toggle("hidden", isLocal);
+  }
+
   function syncDeployModeUI() {
-    const isDocker = getDeployMode() === "docker";
-    $("compose-file-field").classList.toggle("hidden", !isDocker);
+    const isDocker = getCheckedVal("deploy-mode") === "docker";
+    $("docker-options-group").classList.toggle("hidden", !isDocker);
   }
 
   function renderVpsResult(res) {
@@ -140,6 +182,7 @@
       { label: `Swap: ${res.swap_total_mb}MB`, cls: res.swap_total_mb < 1024 && res.ram_total_mb <= 2048 ? "warn" : "" },
       { label: `Disk free: ${res.disk_free_mb}MB`, cls: res.disk_free_mb < 2048 ? "warn" : "ok" },
       { label: `Docker: ${res.tools.docker ? "OK" : "Missing"}`, cls: res.tools.docker ? "ok" : "warn" },
+      { label: `Nginx: ${res.tools.nginx ? "OK" : "Missing"}`, cls: res.tools.nginx ? "ok" : "" },
       { label: `ufw: ${res.ufw.installed ? (res.ufw.active ? "Active" : "Inactive") : "Not installed"}`, cls: res.ufw.active && (!res.ufw.allows_80 || !res.ufw.allows_443) ? "warn" : "" },
       { label: `Path writable: ${res.path_writable ? "Yes" : "No"}`, cls: res.path_writable ? "ok" : "warn" },
     ];
@@ -165,7 +208,6 @@
       });
       panel.appendChild(ul);
     }
-
     setStatus("Kết nối VPS thành công", "ok");
   }
 
@@ -265,7 +307,97 @@
     }
   }
 
-  let lastPollMs = 0;
+  async function previewTemplates() {
+    try {
+      const cfg = readDeployConfig();
+      const vps = readVpsConfig();
+      const res = await apiFetch("/api/ops/preview-templates", {
+        method: "POST",
+        body: JSON.stringify({
+          stack_id: cfg.stack_id,
+          service_name: cfg.service_name,
+          app_port: cfg.app_port,
+          vps_path: vps.vps_path || "/var/www/app",
+          vps_user: vps.vps_user || "ubuntu",
+          build_command: cfg.build_command,
+          start_command: cfg.start_command,
+          shared_items: cfg.shared_items,
+          domain: cfg.domain,
+          is_static: cfg.stack_id === "static" || cfg.stack_id === "vite_spa",
+        }),
+      });
+      $("custom-dockerfile").value = res.dockerfile;
+      $("custom-compose").value = res.compose_yaml;
+      $("generate-docker-templates").checked = true;
+      const details = document.querySelector(".accordion");
+      if (details) details.open = true;
+      appendLog("INFO", "templates", "Đã sinh mẫu Dockerfile & compose.yaml (bind 127.0.0.1).");
+    } catch (err) {
+      appendLog("ERROR", "templates", err.message);
+    }
+  }
+
+  async function runDryRun() {
+    try {
+      const res = await apiFetch("/api/ops/dry-run", {
+        method: "POST",
+        body: JSON.stringify({ vps: readVpsConfig(), deploy: readDeployConfig() }),
+      });
+      const lines = [...res.commands];
+      if (res.warnings && res.warnings.length) {
+        lines.push("", "--- WARNINGS ---", ...res.warnings.map((w) => `! ${w}`));
+      }
+      $("dry-run-output").textContent = lines.join("\n");
+      $("dry-run-panel").classList.remove("hidden");
+    } catch (err) {
+      appendLog("ERROR", "dry-run", err.message);
+    }
+  }
+
+  async function loadReleases() {
+    try {
+      const res = await apiFetch("/api/ops/releases", {
+        method: "POST",
+        body: JSON.stringify(readVpsConfig()),
+      });
+      const select = $("rollback-release-select");
+      select.innerHTML = `<option value="">-- Rollback về bản ngay trước current --</option>`;
+      (res.releases || []).forEach((rel) => {
+        const opt = document.createElement("option");
+        opt.value = rel;
+        opt.textContent = rel === res.current_release_id ? `${rel} (current)` : rel;
+        select.appendChild(opt);
+      });
+      appendLog("INFO", "releases", `Tìm thấy ${res.releases.length} release(s) trên VPS.`);
+    } catch (err) {
+      appendLog("ERROR", "releases", err.message);
+    }
+  }
+
+  async function triggerRollback() {
+    const target = $("rollback-release-select").value || null;
+    const mode = getCheckedVal("deploy-mode");
+    const ok = confirm(
+      "Xác nhận Rollback? Lưu ý: thao tác này KHÔNG tự hoàn tác các destructive DB migration."
+    );
+    if (!ok) return;
+    try {
+      const res = await apiFetch("/api/ops/rollback", {
+        method: "POST",
+        body: JSON.stringify({
+          vps: readVpsConfig(),
+          target_release_id: target,
+          mode,
+          service_name: $("service-name").value.trim() || "app",
+          app_port: Number($("app-port").value || 8000),
+        }),
+      });
+      appendLog("SUCCESS", "rollback", res.message);
+      appendLog("WARN", "rollback", res.warning);
+    } catch (err) {
+      appendLog("ERROR", "rollback", err.message);
+    }
+  }
 
   function connectLogSocket(jobId) {
     if (activeSocket) {
@@ -293,9 +425,7 @@
         await refreshJobStatus(jobId);
       }
     };
-    ws.onerror = () => {
-      appendLog("WARN", "ws", "Mất kết nối WebSocket log.");
-    };
+    ws.onerror = () => appendLog("WARN", "ws", "Mất kết nối WebSocket log.");
   }
 
   async function refreshJobStatus(jobId) {
@@ -303,42 +433,18 @@
       const state = await apiFetch(`/api/deploy/${jobId}`);
       renderSteps(state.steps);
     } catch (_) {
-      // Ignore transient poll errors while streaming.
+      // Ignore transient poll errors.
     }
   }
 
   async function startDeploy() {
-    const sharedItems = $("shared-items").value
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-
-    const payload = {
-      vps: readVpsConfig(),
-      deploy: {
-        local_path: $("local-path").value.trim(),
-        deploy_mode: getDeployMode(),
-        stack_id: $("stack-id").value,
-        service_name: $("service-name").value.trim() || "app",
-        compose_file: $("compose-file").value.trim() || detectedComposeFile || null,
-        install_command: $("install-cmd").value,
-        build_command: $("build-cmd").value,
-        start_command: $("start-cmd").value,
-        app_port: Number($("app-port").value || 8000),
-        healthcheck_path: $("healthcheck-path").value.trim() || "/",
-        healthcheck_enabled: $("healthcheck-enabled").checked,
-        env_content: $("env-content").value,
-        shared_items: sharedItems,
-      },
-    };
-
     try {
       $("btn-deploy").disabled = true;
       $("btn-cancel").disabled = false;
       setStatus("Đang deploy...", "running");
       const job = await apiFetch("/api/deploy/start", {
         method: "POST",
-        body: JSON.stringify(payload),
+        body: JSON.stringify({ vps: readVpsConfig(), deploy: readDeployConfig() }),
       });
       activeJobId = job.job_id;
       renderSteps(job.steps);
@@ -376,33 +482,32 @@
   }
 
   document.addEventListener("DOMContentLoaded", () => {
-    document.querySelectorAll('input[name="key-mode"]').forEach((el) =>
-      el.addEventListener("change", syncKeyModeUI)
-    );
-    document.querySelectorAll('input[name="deploy-mode"]').forEach((el) =>
-      el.addEventListener("change", syncDeployModeUI)
-    );
+    document.querySelectorAll('input[name="key-mode"]').forEach((el) => el.addEventListener("change", syncKeyModeUI));
+    document.querySelectorAll('input[name="source-type"]').forEach((el) => el.addEventListener("change", syncSourceUI));
+    document.querySelectorAll('input[name="deploy-mode"]').forEach((el) => el.addEventListener("change", syncDeployModeUI));
     $("btn-test-conn").addEventListener("click", testConnection);
     $("btn-trust-host").addEventListener("click", trustHost);
     $("btn-browse-folder").addEventListener("click", browseFolder);
     $("btn-scan-project").addEventListener("click", scanProject);
+    $("btn-preview-templates").addEventListener("click", previewTemplates);
+    $("btn-dry-run").addEventListener("click", runDryRun);
+    $("btn-close-dryrun").addEventListener("click", () => $("dry-run-panel").classList.add("hidden"));
+    $("btn-load-releases").addEventListener("click", loadReleases);
+    $("btn-rollback").addEventListener("click", triggerRollback);
     $("btn-deploy").addEventListener("click", startDeploy);
     $("btn-cancel").addEventListener("click", cancelDeploy);
-    $("btn-clear-log").addEventListener("click", () => {
-      $("log-console").innerHTML = "";
-    });
+    $("btn-clear-log").addEventListener("click", () => { $("log-console").innerHTML = ""; });
     $("btn-copy-log").addEventListener("click", async () => {
-      const text = $("log-console").innerText;
-      await navigator.clipboard.writeText(text).catch(() => {});
+      await navigator.clipboard.writeText($("log-console").innerText).catch(() => {});
       appendLog("INFO", "ui", "Đã copy log vào clipboard.");
     });
 
-    // Clean ?token=... from address bar after cookie is issued.
     if (location.search.includes("token=")) {
       history.replaceState({}, document.title, location.pathname);
     }
 
     syncKeyModeUI();
+    syncSourceUI();
     syncDeployModeUI();
     loadDefaults();
   });
