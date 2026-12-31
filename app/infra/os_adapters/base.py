@@ -21,3 +21,19 @@ class OsAdapter(ABC):
     @abstractmethod
     def healthcheck_curl_command(self, port: int, path: str) -> str:
         """Return shell command checking local loopback HTTP readiness."""
+
+    @abstractmethod
+    def install_docker_commands(self, target_user: str) -> list[str]:
+        """Return ordered shell commands to install Docker Engine + Compose plugin."""
+
+    @abstractmethod
+    def install_nginx_command(self) -> str:
+        """Return shell command to install Nginx."""
+
+    @abstractmethod
+    def install_certbot_command(self) -> str:
+        """Return shell command to install Certbot Nginx plugin."""
+
+    @abstractmethod
+    def install_git_command(self) -> str:
+        """Return shell command to install Git."""
