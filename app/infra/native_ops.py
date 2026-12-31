@@ -15,7 +15,12 @@ from app.core.constants import (
     RELEASES_DIR_NAME,
     SHARED_DIR_NAME,
 )
-from app.core.security import ensure_safe_subpath, quote_arg, validate_shared_relpath
+from app.core.security import (
+    ensure_safe_subpath,
+    quote_arg,
+    validate_release_id,
+    validate_shared_relpath,
+)
 from app.infra.os_adapters.debian_ubuntu import DebianUbuntuAdapter
 from app.infra.ssh_client import AsyncSSHClient
 
@@ -145,6 +150,100 @@ async def cleanup_failed_release(
     """Safely remove an incomplete release directory strictly under VPS_PATH."""
     safe_target = ensure_safe_subpath(vps_path, release_dir)
     await ssh.run_command(f"rm -rf {quote_arg(safe_target)}", check=False)
+
+
+async def list_releases(
+    ssh: AsyncSSHClient,
+    vps_path: str,
+) -> tuple[list[str], str | None]:
+    """Return (releases newest-first, current_release_id)."""
+    releases_dir = posixpath.join(vps_path, RELEASES_DIR_NAME)
+    current_link = posixpath.join(vps_path, CURRENT_SYMLINK_NAME)
+    cmd = (
+        f"echo __CUR__=$(readlink -f {quote_arg(current_link)} 2>/dev/null || true); "
+        f"ls -1r {quote_arg(releases_dir)} 2>/dev/null || true"
+    )
+    res = await ssh.run_command(cmd, check=False)
+    current_id: str | None = None
+    releases: list[str] = []
+    for raw_line in res.stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("__CUR__="):
+            resolved = line[len("__CUR__=") :].strip()
+            if resolved.startswith(releases_dir + "/"):
+                current_id = posixpath.basename(resolved)
+        else:
+            releases.append(line)
+    return releases, current_id
+
+
+async def rollback_native_release(
+    ssh: AsyncSSHClient,
+    vps_path: str,
+    target_release_id: str,
+    *,
+    cancel_event: asyncio.Event | None = None,
+    on_log: Callable[[str], None] | None = None,
+) -> str:
+    """Atomically switch current symlink back to a verified existing release."""
+    safe_id = validate_release_id(target_release_id)
+    target_dir = ensure_safe_subpath(
+        vps_path,
+        posixpath.join(vps_path, RELEASES_DIR_NAME, safe_id),
+    )
+    exists_res = await ssh.run_command(
+        f"[ -d {quote_arg(target_dir)} ] && echo OK || echo MISSING",
+        check=False,
+    )
+    if "OK" not in exists_res.stdout:
+        raise FileNotFoundError(f"Release directory not found on VPS: {safe_id}")
+    current_link = posixpath.join(vps_path, CURRENT_SYMLINK_NAME)
+    await switch_current_symlink(
+        ssh,
+        target_dir,
+        current_link,
+        cancel_event=cancel_event,
+        on_log=on_log,
+    )
+    return target_dir
+
+
+async def prune_old_releases(
+    ssh: AsyncSSHClient,
+    vps_path: str,
+    max_keep: int,
+    *,
+    cancel_event: asyncio.Event | None = None,
+    on_log: Callable[[str], None] | None = None,
+) -> list[str]:
+    """Delete releases beyond max_keep while strictly protecting current and valid subpaths."""
+    releases, current_id = await list_releases(ssh, vps_path)
+    keep = set(releases[: max(1, max_keep)])
+    if current_id:
+        keep.add(current_id)
+
+    removed: list[str] = []
+    for rel_id in releases:
+        if rel_id in keep:
+            continue
+        safe_id = validate_release_id(rel_id)
+        target_dir = ensure_safe_subpath(
+            vps_path,
+            posixpath.join(vps_path, RELEASES_DIR_NAME, safe_id),
+        )
+        await ssh.run_command(
+            f"rm -rf {quote_arg(target_dir)}",
+            on_stdout=on_log,
+            on_stderr=on_log,
+            cancel_event=cancel_event,
+            check=False,
+        )
+        removed.append(safe_id)
+    if on_log and removed:
+        on_log(f"Pruned {len(removed)} old release(s): {', '.join(removed)}")
+    return removed
 
 
 async def run_http_healthcheck(

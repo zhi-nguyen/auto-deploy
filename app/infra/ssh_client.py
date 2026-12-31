@@ -181,6 +181,11 @@ class AsyncSSHClient:
                 pass
             self._conn = None
 
+    async def reconnect(self) -> None:
+        """Close and reopen SSH session (e.g. so new group memberships like docker apply)."""
+        await self.close()
+        await self.connect()
+
     def _require_conn(self) -> asyncssh.SSHClientConnection:
         if self._conn is None:
             raise ConnectionError("SSH connection is not open.")

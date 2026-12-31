@@ -26,6 +26,34 @@ class DebianUbuntuAdapter(OsAdapter):
             " 2>/dev/null || echo '000'"
         )
 
+    def install_docker_commands(self, target_user: str) -> list[str]:
+        cmds = [
+            "export DEBIAN_FRONTEND=noninteractive && apt-get update -y && "
+            "apt-get install -y ca-certificates curl gnupg",
+            "install -m 0755 -d /etc/apt/keyrings && "
+            ". /etc/os-release && "
+            "curl -fsSL https://download.docker.com/linux/${ID}/gpg -o /etc/apt/keyrings/docker.asc && "
+            "chmod a+r /etc/apt/keyrings/docker.asc && "
+            'echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] '
+            'https://download.docker.com/linux/${ID} ${VERSION_CODENAME} stable" '
+            "> /etc/apt/sources.list.d/docker.list",
+            "export DEBIAN_FRONTEND=noninteractive && apt-get update -y && "
+            "apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin && "
+            "systemctl enable --now docker",
+        ]
+        if target_user != "root":
+            cmds.append(f"usermod -aG docker {quote_arg(target_user)}")
+        return cmds
+
+    def install_nginx_command(self) -> str:
+        return "export DEBIAN_FRONTEND=noninteractive && apt-get update -y && apt-get install -y nginx && systemctl enable --now nginx"
+
+    def install_certbot_command(self) -> str:
+        return "export DEBIAN_FRONTEND=noninteractive && apt-get update -y && apt-get install -y certbot python3-certbot-nginx"
+
+    def install_git_command(self) -> str:
+        return "export DEBIAN_FRONTEND=noninteractive && apt-get update -y && apt-get install -y git"
+
 
 def resolve_os_adapter(os_id: str, id_like: str) -> OsAdapter | None:
     """Return matching OS adapter or None when unsupported."""
