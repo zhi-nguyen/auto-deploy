@@ -12,7 +12,7 @@
       <span class="brand-dot"></span>
       <div>
         <h1>Auto Deploy VPS</h1>
-        <p class="subtitle">Local MVP · Ubuntu/Debian · AsyncSSH + TOFU · Offline UI</p>
+        <p class="subtitle">Phase 2 · Ubuntu/Debian · AsyncSSH + TOFU · Git/Docker/Nginx/SSL · Offline UI</p>
       </div>
     </div>
     <div class="status-pill" id="global-status">Sẵn sàng</div>
@@ -106,17 +106,56 @@
     <!-- 2. Mã nguồn & Stack -->
     <section class="card">
       <div class="card-header">
-        <h2>2. Mã nguồn Local &amp; Tự nhận diện Stack</h2>
+        <h2>2. Mã nguồn (Local / Git) &amp; Tự nhận diện Stack</h2>
         <button type="button" class="btn btn-secondary" id="btn-scan-project">Phân tích Project</button>
       </div>
-      <div class="input-row">
-        <label class="field grow">
-          <span>Thư mục dự án trên máy Windows *</span>
-          <input type="text" id="local-path" placeholder="F:\Projects\my-app" autocomplete="off" />
+
+      <div class="tabs-inline">
+        <label class="radio-pill">
+          <input type="radio" name="source-type" value="local" checked />
+          <span>Local Folder</span>
         </label>
-        <button type="button" class="btn btn-outline align-end" id="btn-browse-folder">Browse Folder</button>
+        <label class="radio-pill">
+          <input type="radio" name="source-type" value="git" />
+          <span>Git Repo (HTTPS / Deploy Key)</span>
+        </label>
       </div>
-      <p class="hint" id="folder-hint">Hỗ trợ nhập đường dẫn trực tiếp hoặc mở hộp thoại native Windows (tkinter subprocess).</p>
+
+      <div id="source-local-group">
+        <div class="input-row">
+          <label class="field grow">
+            <span>Thư mục dự án trên máy Windows *</span>
+            <input type="text" id="local-path" placeholder="F:\Projects\my-app" autocomplete="off" />
+          </label>
+          <button type="button" class="btn btn-outline align-end" id="btn-browse-folder">Browse Folder</button>
+        </div>
+        <p class="hint" id="folder-hint">Hỗ trợ nhập đường dẫn trực tiếp hoặc mở hộp thoại native Windows (tkinter subprocess).</p>
+        <label class="check-row">
+          <input type="checkbox" id="local-build-enabled" />
+          <span>Build SPA/Static ở máy local trước khi upload (giảm OOM trên VPS RAM thấp)</span>
+        </label>
+      </div>
+
+      <div id="source-git-group" class="hidden">
+        <div class="grid grid-3">
+          <label class="field">
+            <span>Git Repo URL (không nhúng password/token) *</span>
+            <input type="text" id="git-repo-url" placeholder="https://github.com/user/repo.git" autocomplete="off" />
+          </label>
+          <label class="field">
+            <span>Branch / Tag</span>
+            <input type="text" id="git-branch" value="main" autocomplete="off" />
+          </label>
+          <label class="field">
+            <span>HTTPS Token (tùy chọn, chỉ RAM)</span>
+            <input type="password" id="git-token" placeholder="Dùng qua GIT_ASKPASS tạm thời" autocomplete="new-password" />
+          </label>
+        </div>
+        <label class="field">
+          <span>SSH Deploy Key Content (tùy chọn cho git@/ssh://, tự xóa khỏi /tmp sau khi clone)</span>
+          <textarea id="git-deploy-key" rows="3" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
+        </label>
+      </div>
 
       <div id="stack-banner" class="stack-banner hidden"></div>
 
@@ -163,14 +202,15 @@
       </div>
 
       <p class="warning-inline">
-        Lưu ý bảo mật: Các ô <strong>Install / Build / Start</strong> được thực thi trực tiếp như shell script trên VPS — vui lòng kiểm tra kỹ trước khi Deploy.
+        Lưu ý bảo mật: Các ô <strong>Install / Build / Start</strong> được thực thi trực tiếp như shell script trên VPS — hãy xem trước qua nút <strong>Dry-Run</strong> trước khi Deploy.
       </p>
     </section>
 
-    <!-- 3. Chiến lược Deploy & App .env -->
+    <!-- 3. Chiến lược Deploy, Docker, Nginx/SSL & App .env -->
     <section class="card">
       <div class="card-header">
-        <h2>3. Chiến lược Deploy &amp; Biến môi trường (.env)</h2>
+        <h2>3. Chiến lược Deploy, Docker, Nginx/SSL &amp; .env</h2>
+        <button type="button" class="btn btn-outline" id="btn-preview-templates">Xem / Sửa Templates</button>
       </div>
       <div class="grid grid-3">
         <div class="field">
@@ -182,12 +222,12 @@
             </label>
             <label class="radio-pill">
               <input type="radio" name="deploy-mode" value="docker" />
-              <span>Docker (file có sẵn)</span>
+              <span>Docker</span>
             </label>
           </div>
         </div>
         <label class="field">
-          <span>Shared items bền vững (phân tách bằng dấu phẩy)</span>
+          <span>Shared items bền vững (phân tách dấu phẩy)</span>
           <input type="text" id="shared-items" value=".env, data, media, logs" />
         </label>
         <label class="field">
@@ -199,27 +239,110 @@
         </label>
       </div>
 
-      <label class="field hidden" id="compose-file-field">
-        <span>Compose file (nếu dùng Docker Compose)</span>
-        <input type="text" id="compose-file" placeholder="compose.yaml" />
+      <div id="docker-options-group" class="option-box hidden">
+        <div class="grid grid-2">
+          <label class="check-row">
+            <input type="checkbox" id="auto-install-docker" />
+            <span>Tự động cài Docker &amp; Compose nếu VPS chưa có (tự reconnect SSH sau usermod)</span>
+          </label>
+          <label class="check-row">
+            <input type="checkbox" id="generate-docker-templates" />
+            <span>Tự sinh Dockerfile &amp; compose.yaml (bind 127.0.0.1 bảo vệ ufw)</span>
+          </label>
+        </div>
+        <div class="grid grid-2">
+          <label class="field">
+            <span>Compose file name</span>
+            <input type="text" id="compose-file" placeholder="compose.yaml" />
+          </label>
+          <label class="check-row align-end">
+            <input type="checkbox" id="prune-docker-images" />
+            <span>Dọn Docker dangling images sau deploy (giữ tag :prev)</span>
+          </label>
+        </div>
+      </div>
+
+      <details class="accordion">
+        <summary>Template Dockerfile &amp; compose.yaml tùy chỉnh (khi bật Tự sinh Templates)</summary>
+        <div class="grid grid-2">
+          <label class="field">
+            <span>Dockerfile</span>
+            <textarea id="custom-dockerfile" rows="6" placeholder="Bấm 'Xem / Sửa Templates' để sinh mẫu"></textarea>
+          </label>
+          <label class="field">
+            <span>compose.yaml</span>
+            <textarea id="custom-compose" rows="6" placeholder="Bấm 'Xem / Sửa Templates' để sinh mẫu"></textarea>
+          </label>
+        </div>
+      </details>
+
+      <details class="accordion">
+        <summary>Nginx Reverse Proxy &amp; Certbot SSL (Idempotent — giữ nguyên block SSL đã có)</summary>
+        <div class="grid grid-3">
+          <label class="check-row">
+            <input type="checkbox" id="nginx-enabled" />
+            <span>Cấu hình Nginx Reverse Proxy / Static</span>
+          </label>
+          <label class="field">
+            <span>Domain</span>
+            <input type="text" id="domain" placeholder="app.example.com" autocomplete="off" />
+          </label>
+          <label class="field">
+            <span>Email Let's Encrypt (nếu bật SSL)</span>
+            <div class="inline-check">
+              <input type="checkbox" id="ssl-enabled" />
+              <input type="text" id="ssl-email" placeholder="admin@example.com" autocomplete="off" />
+            </div>
+          </label>
+        </div>
+      </details>
+
+      <label class="check-row">
+        <input type="checkbox" id="prune-enabled" checked />
+        <span>Tự dọn release cũ (giữ N bản gần nhất &amp; bảo vệ symlink current)</span>
       </label>
 
       <label class="field">
         <span>App .env Content (ghi vào shared/.env với quyền chmod 600, tự che giá trị secret trên log)</span>
-        <textarea id="env-content" rows="5" placeholder="DATABASE_URL=...&#10;SECRET_KEY=..."></textarea>
+        <textarea id="env-content" rows="4" placeholder="DATABASE_URL=...&#10;SECRET_KEY=..."></textarea>
       </label>
     </section>
 
-    <!-- 4. Thực thi & Live Console -->
+    <!-- 4. Thực thi, Dry-Run, Rollback & Live Console -->
     <section class="card">
       <div class="card-header">
-        <h2>4. Thực thi &amp; Live Log Console</h2>
+        <h2>4. Thực thi, Dry-Run, Rollback &amp; Live Console</h2>
         <div class="btn-group">
+          <button type="button" class="btn btn-outline" id="btn-dry-run">Dry-Run (Xem lệnh)</button>
           <button type="button" class="btn btn-primary" id="btn-deploy">Deploy</button>
           <button type="button" class="btn btn-danger" id="btn-cancel" disabled>Cancel</button>
           <button type="button" class="btn btn-outline" id="btn-clear-log">Clear Log</button>
           <button type="button" class="btn btn-outline" id="btn-copy-log">Copy Log</button>
         </div>
+      </div>
+
+      <div id="dry-run-panel" class="inspect-panel hidden">
+        <div class="card-header">
+          <strong>Dry-Run Preview (lệnh đã che secret)</strong>
+          <button type="button" class="btn btn-outline" id="btn-close-dryrun">Đóng</button>
+        </div>
+        <pre id="dry-run-output" class="preview-pre"></pre>
+      </div>
+
+      <div class="rollback-box">
+        <div class="input-row">
+          <label class="field grow">
+            <span>Rollback 1 click (Native release hoặc Docker :prev)</span>
+            <select id="rollback-release-select">
+              <option value="">-- Bấm 'Tải Releases' hoặc rollback bản ngay trước --</option>
+            </select>
+          </label>
+          <button type="button" class="btn btn-secondary align-end" id="btn-load-releases">Tải Releases</button>
+          <button type="button" class="btn btn-warn align-end" id="btn-rollback">Rollback</button>
+        </div>
+        <p class="warning-inline">
+          Lưu ý: Rollback chỉ khôi phục mã nguồn / container image — KHÔNG tự hoàn tác destructive DB migration (drop/rename cột).
+        </p>
       </div>
 
       <div id="steps-bar" class="steps-grid"></div>
