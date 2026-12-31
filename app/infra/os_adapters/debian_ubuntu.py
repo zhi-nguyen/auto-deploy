@@ -56,8 +56,10 @@ class DebianUbuntuAdapter(OsAdapter):
 
 
 def resolve_os_adapter(os_id: str, id_like: str) -> OsAdapter | None:
-    """Return matching OS adapter or None when unsupported."""
-    adapter = DebianUbuntuAdapter()
-    if adapter.parse_os_family(os_id, id_like):
-        return adapter
+    """Return matching OS adapter (Debian/Ubuntu or RHEL-like) or None when unsupported."""
+    from app.infra.os_adapters.rhel import RhelAdapter
+
+    for adapter in (DebianUbuntuAdapter(), RhelAdapter()):
+        if adapter.parse_os_family(os_id, id_like):
+            return adapter
     return None
