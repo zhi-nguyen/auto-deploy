@@ -166,6 +166,7 @@ STEP_STATUS_CANCELLED: str = "CANCELLED"
 
 # Supported OS families
 OS_FAMILY_DEBIAN: str = "debian"
+OS_FAMILY_RHEL: str = "rhel"
 OS_FAMILY_UNSUPPORTED: str = "unsupported"
 
 # Deploy modes
@@ -216,6 +217,23 @@ CERTBOT_MANAGED_MARKERS: tuple[str, ...] = ("ssl_certificate", "managed by Certb
 # Local build output defaults (Phase 2)
 ALLOWED_LOCAL_BUILD_TOOLS: frozenset[str] = frozenset({"npm", "pnpm", "yarn"})
 DEFAULT_STATIC_BUILD_DIRS: tuple[str, ...] = ("dist", "build", "out")
+
+# Profiles, keyring & deploy history (Phase 3)
+KEYRING_SERVICE_NAME: str = "auto-deploy-vps"
+DEFAULT_PROFILES_PATH: str = "data/profiles.json"
+DEFAULT_HISTORY_PATH: str = "data/history.json"
+MAX_HISTORY_ENTRIES: int = 100
+MONOREPO_CANDIDATE_DIRS: tuple[str, ...] = (
+    "frontend",
+    "web",
+    "client",
+    "ui",
+    "backend",
+    "api",
+    "server",
+    "worker",
+    "celery",
+)
 
 
 def is_forbidden_root_path(path: PurePosixPath) -> bool:
