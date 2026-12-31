@@ -39,9 +39,18 @@ def _parse_int(value: str, default: int = 0) -> int:
 
 def _parse_ufw(raw: str) -> UfwStatus:
     if "__UFW_NOT_INSTALLED__" in raw:
-        return UfwStatus(installed=False, active=False, raw_summary="ufw not installed")
+        return UfwStatus(installed=False, active=False, raw_summary="firewall not installed")
     lower = raw.lower()
-    active = "status: active" in lower
+    # Support both ufw and firewalld outputs.
+    if "running" in lower and ("http" in lower or "https" in lower or "80/tcp" in lower or "443/tcp" in lower):
+        return UfwStatus(
+            installed=True,
+            active=True,
+            allows_80=("http" in lower or "80/tcp" in lower),
+            allows_443=("https" in lower or "443/tcp" in lower),
+            raw_summary="firewalld: running",
+        )
+    active = "status: active" in lower or lower.startswith("running")
     allows_80 = bool(re.search(r"\b(80/tcp|80|http|nginx full|nginx http)\b.*allow", lower))
     allows_443 = bool(re.search(r"\b(443/tcp|443|https|nginx full|nginx https)\b.*allow", lower))
     summary_line = raw.splitlines()[0].strip() if raw.splitlines() else ""
