@@ -61,6 +61,8 @@ class AppSettings(BaseSettings):
     )
 
     known_hosts_path: str = Field(default="data/known_hosts")
+    profiles_path: str = Field(default="data/profiles.json")
+    history_path: str = Field(default="data/history.json")
     log_level: str = Field(default="INFO")
 
     default_vps_host: str = Field(default="")
@@ -69,12 +71,23 @@ class AppSettings(BaseSettings):
     default_vps_path: str = Field(default="")
     default_ssh_key_path: str = Field(default="")
 
-    def resolved_known_hosts_path(self) -> Path:
-        """Resolve known_hosts path relative to project root when relative."""
-        candidate = Path(self.known_hosts_path)
+    def _resolve_project_path(self, raw_path: str) -> Path:
+        candidate = Path(raw_path)
         if candidate.is_absolute():
             return candidate
         return PROJECT_ROOT / candidate
+
+    def resolved_known_hosts_path(self) -> Path:
+        """Resolve known_hosts path relative to project root when relative."""
+        return self._resolve_project_path(self.known_hosts_path)
+
+    def resolved_profiles_path(self) -> Path:
+        """Resolve profiles JSON path relative to project root when relative."""
+        return self._resolve_project_path(self.profiles_path)
+
+    def resolved_history_path(self) -> Path:
+        """Resolve deploy history JSON path relative to project root when relative."""
+        return self._resolve_project_path(self.history_path)
 
 
 @lru_cache(maxsize=1)
