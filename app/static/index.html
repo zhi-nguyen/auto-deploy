@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Auto Deploy VPS — Local UI</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <div>
+        <h1>Auto Deploy VPS</h1>
+        <p class="subtitle">Local MVP · Ubuntu/Debian · AsyncSSH + TOFU · Offline UI</p>
+      </div>
+    </div>
+    <div class="status-pill" id="global-status">Sẵn sàng</div>
+  </header>
+
+  <main class="container">
+    <!-- 1. Kết nối VPS -->
+    <section class="card">
+      <div class="card-header">
+        <h2>1. Kết nối VPS &amp; Pre-flight Check</h2>
+        <button type="button" class="btn btn-secondary" id="btn-test-conn">Test Connection</button>
+      </div>
+      <div class="grid grid-4">
+        <label class="field">
+          <span>VPS_HOST *</span>
+          <input type="text" id="vps-host" placeholder="203.0.113.10 hoặc vps.example.com" autocomplete="off" />
+        </label>
+        <label class="field">
+          <span>VPS_USER *</span>
+          <input type="text" id="vps-user" placeholder="ubuntu hoặc root" autocomplete="off" />
+        </label>
+        <label class="field">
+          <span>VPS_PORT</span>
+          <input type="number" id="vps-port" value="22" min="1" max="65535" />
+        </label>
+        <label class="field">
+          <span>VPS_PATH *</span>
+          <input type="text" id="vps-path" placeholder="/var/www/my-app" autocomplete="off" />
+        </label>
+      </div>
+
+      <div class="tabs-inline">
+        <label class="radio-pill">
+          <input type="radio" name="key-mode" value="path" checked />
+          <span>Đường dẫn file SSH_KEY</span>
+        </label>
+        <label class="radio-pill">
+          <input type="radio" name="key-mode" value="content" />
+          <span>Dán nội dung key (chỉ giữ trong RAM)</span>
+        </label>
+      </div>
+
+      <div id="key-path-group" class="grid grid-2">
+        <label class="field">
+          <span>SSH_KEY_PATH *</span>
+          <input type="text" id="ssh-key-path" placeholder="C:\Users\you\.ssh\id_ed25519" autocomplete="off" />
+        </label>
+        <div class="grid grid-2">
+          <label class="field">
+            <span>SSH Passphrase (tùy chọn)</span>
+            <input type="password" id="ssh-passphrase" placeholder="Chỉ giữ trong RAM" autocomplete="new-password" />
+          </label>
+          <label class="field">
+            <span>SUDO Password (tùy chọn)</span>
+            <input type="password" id="sudo-password" placeholder="Nếu user thiếu NOPASSWD" autocomplete="new-password" />
+          </label>
+        </div>
+      </div>
+
+      <div id="key-content-group" class="hidden">
+        <label class="field">
+          <span>SSH_KEY Content (tự chuẩn hóa CRLF → LF, không ghi ra ổ cứng)</span>
+          <textarea id="ssh-key-content" rows="4" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----&#10;..."></textarea>
+        </label>
+        <div class="grid grid-2">
+          <label class="field">
+            <span>SSH Passphrase (tùy chọn)</span>
+            <input type="password" id="ssh-passphrase-alt" placeholder="Chỉ giữ trong RAM" autocomplete="new-password" />
+          </label>
+          <label class="field">
+            <span>SUDO Password (tùy chọn)</span>
+            <input type="password" id="sudo-password-alt" placeholder="Nếu user thiếu NOPASSWD" autocomplete="new-password" />
+          </label>
+        </div>
+      </div>
+
+      <!-- TOFU Confirmation Banner -->
+      <div id="tofu-box" class="alert alert-warn hidden">
+        <div class="alert-body">
+          <strong id="tofu-title">Xác nhận SSH Host Key (TOFU)</strong>
+          <p id="tofu-message"></p>
+          <code id="tofu-fingerprint"></code>
+        </div>
+        <button type="button" class="btn btn-warn" id="btn-trust-host">Tin cậy &amp; Lưu Fingerprint</button>
+      </div>
+
+      <!-- VPS Inspection Result -->
+      <div id="vps-result" class="inspect-panel hidden"></div>
+    </section>
+
+    <!-- 2. Mã nguồn & Stack -->
+    <section class="card">
+      <div class="card-header">
+        <h2>2. Mã nguồn Local &amp; Tự nhận diện Stack</h2>
+        <button type="button" class="btn btn-secondary" id="btn-scan-project">Phân tích Project</button>
+      </div>
+      <div class="input-row">
+        <label class="field grow">
+          <span>Thư mục dự án trên máy Windows *</span>
+          <input type="text" id="local-path" placeholder="F:\Projects\my-app" autocomplete="off" />
+        </label>
+        <button type="button" class="btn btn-outline align-end" id="btn-browse-folder">Browse Folder</button>
+      </div>
+      <p class="hint" id="folder-hint">Hỗ trợ nhập đường dẫn trực tiếp hoặc mở hộp thoại native Windows (tkinter subprocess).</p>
+
+      <div id="stack-banner" class="stack-banner hidden"></div>
+
+      <div class="grid grid-3">
+        <label class="field">
+          <span>Stack ID</span>
+          <select id="stack-id">
+            <option value="docker_compose">Docker Compose (có sẵn)</option>
+            <option value="dockerfile">Dockerfile (có sẵn)</option>
+            <option value="python_fastapi">Python (FastAPI)</option>
+            <option value="python_django">Python (Django)</option>
+            <option value="python_flask">Python (Flask)</option>
+            <option value="python_generic">Python (Generic)</option>
+            <option value="nextjs">Next.js</option>
+            <option value="vite_spa">Vite SPA</option>
+            <option value="node_backend">Node.js Backend</option>
+            <option value="static">Static Website</option>
+            <option value="custom">Custom</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Service Name</span>
+          <input type="text" id="service-name" value="app" autocomplete="off" />
+        </label>
+        <label class="field">
+          <span>App Port</span>
+          <input type="number" id="app-port" value="8000" min="1" max="65535" />
+        </label>
+      </div>
+
+      <div class="grid grid-3">
+        <label class="field">
+          <span>Install Command</span>
+          <input type="text" id="install-cmd" placeholder="Để trống nếu không cần" autocomplete="off" />
+        </label>
+        <label class="field">
+          <span>Build Command</span>
+          <input type="text" id="build-cmd" placeholder="Ví dụ: npm run build" autocomplete="off" />
+        </label>
+        <label class="field">
+          <span>Start Command</span>
+          <input type="text" id="start-cmd" placeholder="Ví dụ: .venv/bin/uvicorn app.main:app ..." autocomplete="off" />
+        </label>
+      </div>
+
+      <p class="warning-inline">
+        Lưu ý bảo mật: Các ô <strong>Install / Build / Start</strong> được thực thi trực tiếp như shell script trên VPS — vui lòng kiểm tra kỹ trước khi Deploy.
+      </p>
+    </section>
+
+    <!-- 3. Chiến lược Deploy & App .env -->
+    <section class="card">
+      <div class="card-header">
+        <h2>3. Chiến lược Deploy &amp; Biến môi trường (.env)</h2>
+      </div>
+      <div class="grid grid-3">
+        <div class="field">
+          <span>Chế độ triển khai</span>
+          <div class="tabs-inline">
+            <label class="radio-pill">
+              <input type="radio" name="deploy-mode" value="native" checked />
+              <span>Native (releases/ + shared/)</span>
+            </label>
+            <label class="radio-pill">
+              <input type="radio" name="deploy-mode" value="docker" />
+              <span>Docker (file có sẵn)</span>
+            </label>
+          </div>
+        </div>
+        <label class="field">
+          <span>Shared items bền vững (phân tách bằng dấu phẩy)</span>
+          <input type="text" id="shared-items" value=".env, data, media, logs" />
+        </label>
+        <label class="field">
+          <span>Healthcheck Path (127.0.0.1:PORT)</span>
+          <div class="inline-check">
+            <input type="checkbox" id="healthcheck-enabled" checked />
+            <input type="text" id="healthcheck-path" value="/" />
+          </div>
+        </label>
+      </div>
+
+      <label class="field hidden" id="compose-file-field">
+        <span>Compose file (nếu dùng Docker Compose)</span>
+        <input type="text" id="compose-file" placeholder="compose.yaml" />
+      </label>
+
+      <label class="field">
+        <span>App .env Content (ghi vào shared/.env với quyền chmod 600, tự che giá trị secret trên log)</span>
+        <textarea id="env-content" rows="5" placeholder="DATABASE_URL=...&#10;SECRET_KEY=..."></textarea>
+      </label>
+    </section>
+
+    <!-- 4. Thực thi & Live Console -->
+    <section class="card">
+      <div class="card-header">
+        <h2>4. Thực thi &amp; Live Log Console</h2>
+        <div class="btn-group">
+          <button type="button" class="btn btn-primary" id="btn-deploy">Deploy</button>
+          <button type="button" class="btn btn-danger" id="btn-cancel" disabled>Cancel</button>
+          <button type="button" class="btn btn-outline" id="btn-clear-log">Clear Log</button>
+          <button type="button" class="btn btn-outline" id="btn-copy-log">Copy Log</button>
+        </div>
+      </div>
+
+      <div id="steps-bar" class="steps-grid"></div>
+      <div class="console" id="log-console" aria-live="polite"></div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
