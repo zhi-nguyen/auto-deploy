@@ -12,7 +12,7 @@
       <span class="brand-dot"></span>
       <div>
         <h1>Auto Deploy VPS</h1>
-        <p class="subtitle">Phase 2 · Ubuntu/Debian · AsyncSSH + TOFU · Git/Docker/Nginx/SSL · Offline UI</p>
+        <p class="subtitle">Phase 3 · Ubuntu/Debian &amp; RHEL-like · AsyncSSH + TOFU · Keyring Profiles · Monorepo · Offline UI</p>
       </div>
     </div>
     <div class="status-pill" id="global-status">Sẵn sàng</div>
@@ -24,6 +24,15 @@
       <div class="card-header">
         <h2>1. Kết nối VPS &amp; Pre-flight Check</h2>
         <button type="button" class="btn btn-secondary" id="btn-test-conn">Test Connection</button>
+      </div>
+      <div class="profile-bar">
+        <select id="profile-select">
+          <option value="">-- Profiles đã lưu (secret qua OS Keyring) --</option>
+        </select>
+        <input type="text" id="profile-name" placeholder="Tên profile (vd: prod-vps)" />
+        <button type="button" class="btn btn-outline" id="btn-load-profile">Load</button>
+        <button type="button" class="btn btn-outline" id="btn-save-profile">Save</button>
+        <button type="button" class="btn btn-danger" id="btn-delete-profile">Xóa</button>
       </div>
       <div class="grid grid-4">
         <label class="field">
@@ -107,7 +116,10 @@
     <section class="card">
       <div class="card-header">
         <h2>2. Mã nguồn (Local / Git) &amp; Tự nhận diện Stack</h2>
-        <button type="button" class="btn btn-secondary" id="btn-scan-project">Phân tích Project</button>
+        <div class="btn-group">
+          <button type="button" class="btn btn-outline" id="btn-scan-monorepo">Quét Monorepo</button>
+          <button type="button" class="btn btn-secondary" id="btn-scan-project">Phân tích Project</button>
+        </div>
       </div>
 
       <div class="tabs-inline">
@@ -158,6 +170,17 @@
       </div>
 
       <div id="stack-banner" class="stack-banner hidden"></div>
+      <div id="monorepo-panel" class="inspect-panel hidden">
+        <div class="card-header">
+          <strong id="monorepo-summary">Monorepo</strong>
+          <div class="btn-group">
+            <label class="check-row"><input type="checkbox" id="mono-postgres" /><span>Postgres</span></label>
+            <label class="check-row"><input type="checkbox" id="mono-redis" /><span>Redis</span></label>
+            <button type="button" class="btn btn-secondary" id="btn-gen-monorepo">Sinh compose.yaml</button>
+          </div>
+        </div>
+        <div id="monorepo-services" class="badge-row"></div>
+      </div>
 
       <div class="grid grid-3">
         <label class="field">
@@ -347,6 +370,15 @@
 
       <div id="steps-bar" class="steps-grid"></div>
       <div class="console" id="log-console" aria-live="polite"></div>
+    </section>
+
+    <!-- 5. Lịch sử Deploy -->
+    <section class="card">
+      <div class="card-header">
+        <h2>5. Lịch sử Deploy (Logs đã che secrets)</h2>
+        <button type="button" class="btn btn-outline" id="btn-load-history">Tải lịch sử</button>
+      </div>
+      <div id="history-list" class="history-list"></div>
     </section>
   </main>
 

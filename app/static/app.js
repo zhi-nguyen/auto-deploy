@@ -8,6 +8,8 @@
   let pendingTofu = null;
   let detectedComposeFile = null;
   let lastPollMs = 0;
+  let savedProfiles = [];
+  let monorepoResult = null;
 
   function setStatus(text, kind = "") {
     const pill = $("global-status");
@@ -481,19 +483,210 @@
     }
   }
 
+  async function refreshProfiles() {
+    try {
+      savedProfiles = await apiFetch("/api/profiles");
+      const sel = $("profile-select");
+      sel.innerHTML = `<option value="">-- Profiles đã lưu (secret qua OS Keyring) --</option>`;
+      savedProfiles.forEach((p) => {
+        const opt = document.createElement("option");
+        opt.value = p.profile_id;
+        opt.textContent = `${p.name} (${p.vps_user}@${p.vps_host})`;
+        sel.appendChild(opt);
+      });
+    } catch (_) {
+      // Ignore on startup.
+    }
+  }
+
+  async function loadSelectedProfile() {
+    const id = $("profile-select").value;
+    const p = savedProfiles.find((item) => item.profile_id === id);
+    if (!p) return;
+    $("profile-name").value = p.name;
+    $("vps-host").value = p.vps_host;
+    $("vps-user").value = p.vps_user;
+    $("vps-port").value = p.vps_port;
+    $("vps-path").value = p.vps_path;
+    $("ssh-key-path").value = p.ssh_key_path || "";
+    $("service-name").value = p.service_name || "app";
+    if (p.domain) $("domain").value = p.domain;
+    const secrets = await apiFetch(`/api/profiles/${id}/secrets`).catch(() => null);
+    if (secrets && secrets.keyring_available) {
+      if (secrets.ssh_passphrase) $("ssh-passphrase").value = secrets.ssh_passphrase;
+      if (secrets.sudo_password) $("sudo-password").value = secrets.sudo_password;
+      if (secrets.git_token) $("git-token").value = secrets.git_token;
+    }
+    appendLog("INFO", "profile", `Đã nạp profile '${p.name}'.`);
+  }
+
+  async function saveProfile() {
+    const name = $("profile-name").value.trim();
+    if (!name) {
+      appendLog("WARN", "profile", "Nhập tên profile trước khi lưu.");
+      return;
+    }
+    try {
+      const saved = await apiFetch("/api/profiles", {
+        method: "POST",
+        body: JSON.stringify({
+          profile_id: $("profile-select").value || null,
+          name,
+          vps_host: $("vps-host").value.trim(),
+          vps_user: $("vps-user").value.trim(),
+          vps_port: Number($("vps-port").value || 22),
+          vps_path: $("vps-path").value.trim(),
+          ssh_key_path: $("ssh-key-path").value.trim() || null,
+          service_name: $("service-name").value.trim() || "app",
+          domain: $("domain").value.trim() || null,
+          save_secrets_to_keyring: true,
+          ssh_passphrase: $("ssh-passphrase").value || $("ssh-passphrase-alt").value || null,
+          sudo_password: $("sudo-password").value || $("sudo-password-alt").value || null,
+          git_token: $("git-token").value || null,
+        }),
+      });
+      await refreshProfiles();
+      $("profile-select").value = saved.profile_id;
+      appendLog("SUCCESS", "profile", `Đã lưu profile '${saved.name}' (secrets chỉ lưu trong OS Keyring).`);
+    } catch (err) {
+      appendLog("ERROR", "profile", err.message);
+    }
+  }
+
+  async function deleteProfile() {
+    const id = $("profile-select").value;
+    if (!id) return;
+    try {
+      await apiFetch(`/api/profiles/${id}`, { method: "DELETE" });
+      await refreshProfiles();
+      $("profile-name").value = "";
+      appendLog("INFO", "profile", "Đã xóa profile & secrets tương ứng.");
+    } catch (err) {
+      appendLog("ERROR", "profile", err.message);
+    }
+  }
+
+  async function scanMonorepo() {
+    const localPath = $("local-path").value.trim();
+    if (!localPath) {
+      appendLog("WARN", "monorepo", "Vui lòng nhập hoặc chọn thư mục trước.");
+      return;
+    }
+    try {
+      const res = await apiFetch("/api/project/scan-monorepo", {
+        method: "POST",
+        body: JSON.stringify({ local_path: localPath }),
+      });
+      monorepoResult = res;
+      const panel = $("monorepo-panel");
+      panel.classList.remove("hidden");
+      $("monorepo-summary").textContent = res.is_monorepo
+        ? `Monorepo: ${res.services.length} services`
+        : `Tìm thấy ${res.services.length} service`;
+      $("mono-postgres").checked = (res.suggested_addons || []).includes("postgres");
+      $("mono-redis").checked = (res.suggested_addons || []).includes("redis");
+      const wrap = $("monorepo-services");
+      wrap.innerHTML = "";
+      res.services.forEach((s) => {
+        const badge = document.createElement("span");
+        badge.className = "badge ok";
+        badge.textContent = `${s.name} (${s.stack.stack_label} :${s.stack.app_port})`;
+        wrap.appendChild(badge);
+      });
+      appendLog("INFO", "monorepo", `Quét monorepo: ${res.services.length} service(s).`);
+    } catch (err) {
+      appendLog("ERROR", "monorepo", err.message);
+    }
+  }
+
+  async function generateMonorepoCompose() {
+    if (!monorepoResult || !monorepoResult.services.length) return;
+    try {
+      const res = await apiFetch("/api/ops/monorepo-compose", {
+        method: "POST",
+        body: JSON.stringify({
+          services: monorepoResult.services,
+          include_postgres: $("mono-postgres").checked,
+          include_redis: $("mono-redis").checked,
+          bind_loopback: true,
+        }),
+      });
+      $("custom-compose").value = res.compose_yaml;
+      $("generate-docker-templates").checked = true;
+      const dockerRadio = document.querySelector('input[name="deploy-mode"][value="docker"]');
+      if (dockerRadio) dockerRadio.checked = true;
+      syncDeployModeUI();
+      const details = document.querySelector(".accordion");
+      if (details) details.open = true;
+      appendLog("SUCCESS", "monorepo", "Đã sinh compose.yaml đa service (bind 127.0.0.1).");
+    } catch (err) {
+      appendLog("ERROR", "monorepo", err.message);
+    }
+  }
+
+  async function loadHistory() {
+    try {
+      const entries = await apiFetch("/api/history");
+      const box = $("history-list");
+      box.innerHTML = "";
+      if (!entries.length) {
+        box.innerHTML = `<p class="hint">Chưa có lịch sử deploy nào.</p>`;
+        return;
+      }
+      entries.forEach((item) => {
+        const row = document.createElement("div");
+        row.className = "history-row";
+        const info = document.createElement("div");
+        info.textContent = `${item.status} | ${item.vps_host}:${item.vps_path} | release ${item.release_id} | ${item.created_at}`;
+        const actions = document.createElement("div");
+        actions.className = "btn-group";
+        const viewBtn = document.createElement("button");
+        viewBtn.type = "button";
+        viewBtn.className = "btn btn-outline";
+        viewBtn.textContent = "Xem log";
+        viewBtn.onclick = async () => {
+          const detail = await apiFetch(`/api/history/${item.job_id}`);
+          $("log-console").innerHTML = "";
+          (detail.logs || []).forEach((l) => appendLog(l.level, l.step, l.message, l.timestamp));
+        };
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "btn btn-danger";
+        delBtn.textContent = "Xóa";
+        delBtn.onclick = async () => {
+          await apiFetch(`/api/history/${item.job_id}`, { method: "DELETE" });
+          await loadHistory();
+        };
+        actions.appendChild(viewBtn);
+        actions.appendChild(delBtn);
+        row.appendChild(info);
+        row.appendChild(actions);
+        box.appendChild(row);
+      });
+    } catch (err) {
+      appendLog("ERROR", "history", err.message);
+    }
+  }
+
   document.addEventListener("DOMContentLoaded", () => {
     document.querySelectorAll('input[name="key-mode"]').forEach((el) => el.addEventListener("change", syncKeyModeUI));
     document.querySelectorAll('input[name="source-type"]').forEach((el) => el.addEventListener("change", syncSourceUI));
     document.querySelectorAll('input[name="deploy-mode"]').forEach((el) => el.addEventListener("change", syncDeployModeUI));
     $("btn-test-conn").addEventListener("click", testConnection);
     $("btn-trust-host").addEventListener("click", trustHost);
+    $("btn-load-profile").addEventListener("click", loadSelectedProfile);
+    $("btn-save-profile").addEventListener("click", saveProfile);
+    $("btn-delete-profile").addEventListener("click", deleteProfile);
     $("btn-browse-folder").addEventListener("click", browseFolder);
     $("btn-scan-project").addEventListener("click", scanProject);
+    $("btn-scan-monorepo").addEventListener("click", scanMonorepo);
+    $("btn-gen-monorepo").addEventListener("click", generateMonorepoCompose);
     $("btn-preview-templates").addEventListener("click", previewTemplates);
     $("btn-dry-run").addEventListener("click", runDryRun);
     $("btn-close-dryrun").addEventListener("click", () => $("dry-run-panel").classList.add("hidden"));
     $("btn-load-releases").addEventListener("click", loadReleases);
     $("btn-rollback").addEventListener("click", triggerRollback);
+    $("btn-load-history").addEventListener("click", loadHistory);
     $("btn-deploy").addEventListener("click", startDeploy);
     $("btn-cancel").addEventListener("click", cancelDeploy);
     $("btn-clear-log").addEventListener("click", () => { $("log-console").innerHTML = ""; });
@@ -510,5 +703,7 @@
     syncSourceUI();
     syncDeployModeUI();
     loadDefaults();
+    refreshProfiles();
+    loadHistory();
   });
 })();
