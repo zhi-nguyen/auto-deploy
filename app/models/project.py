@@ -10,8 +10,18 @@ from app.core.constants import (
     DEPLOY_MODE_NATIVE,
     MAX_PORT,
     MIN_PORT,
+    SOURCE_TYPE_GIT,
+    SOURCE_TYPE_LOCAL,
 )
-from app.core.security import validate_shared_relpath
+from app.core.security import (
+    normalize_private_key,
+    validate_domain,
+    validate_email,
+    validate_git_branch,
+    validate_git_url,
+    validate_service_name,
+    validate_shared_relpath,
+)
 
 
 class FolderScanRequest(BaseModel):
@@ -50,7 +60,13 @@ class StackInfo(BaseModel):
 class DeployConfig(BaseModel):
     """Editable deploy configuration confirmed by the user."""
 
-    local_path: str = Field(..., min_length=1, max_length=1024)
+    source_type: str = Field(default=SOURCE_TYPE_LOCAL)
+    local_path: str = Field(default="", max_length=1024)
+    git_repo_url: str | None = Field(default=None, max_length=512)
+    git_branch: str = Field(default="main", max_length=128)
+    git_deploy_key_content: str | None = Field(default=None)
+    git_token: str | None = Field(default=None)
+
     deploy_mode: str = Field(default=DEPLOY_MODE_NATIVE)
     stack_id: str = Field(..., min_length=1, max_length=64)
     service_name: str = Field(default="app", min_length=1, max_length=64)
@@ -64,6 +80,28 @@ class DeployConfig(BaseModel):
     env_content: str = ""
     shared_items: list[str] = Field(default_factory=lambda: list(DEFAULT_SHARED_ITEMS))
 
+    # Phase 2 automation options
+    auto_install_docker: bool = False
+    generate_docker_templates: bool = False
+    custom_dockerfile: str | None = None
+    custom_compose: str | None = None
+    nginx_enabled: bool = False
+    domain: str | None = None
+    ssl_enabled: bool = False
+    ssl_email: str | None = None
+    prune_enabled: bool = True
+    prune_docker_images: bool = False
+    local_build_enabled: bool = False
+    local_build_output_dir: str | None = None
+
+    @field_validator("source_type")
+    @classmethod
+    def _check_source_type(cls, value: str) -> str:
+        st = value.strip().lower()
+        if st not in {SOURCE_TYPE_LOCAL, SOURCE_TYPE_GIT}:
+            raise ValueError(f"Unsupported source_type: {value!r}")
+        return st
+
     @field_validator("deploy_mode")
     @classmethod
     def _check_mode(cls, value: str) -> str:
@@ -71,6 +109,11 @@ class DeployConfig(BaseModel):
         if mode not in {DEPLOY_MODE_DOCKER, DEPLOY_MODE_NATIVE}:
             raise ValueError(f"Unsupported deploy_mode: {value!r}")
         return mode
+
+    @field_validator("service_name")
+    @classmethod
+    def _check_service_name(cls, value: str) -> str:
+        return validate_service_name(value)
 
     @field_validator("shared_items")
     @classmethod
@@ -84,3 +127,92 @@ class DeployConfig(BaseModel):
         if not cleaned.startswith("/"):
             return "/" + cleaned
         return cleaned
+
+    @field_validator("git_branch")
+    @classmethod
+    def _check_git_branch(cls, value: str) -> str:
+        return validate_git_branch(value) if value.strip() else "main"
+
+    @field_validator("git_repo_url")
+    @classmethod
+    def _check_git_url(cls, value: str | None) -> str | None:
+        if not value or not value.strip():
+            return None
+        return validate_git_url(value)
+
+    @field_validator("git_deploy_key_content")
+    @classmethod
+    def _check_git_key(cls, value: str | None) -> str | None:
+        if not value or not value.strip():
+            return None
+        return normalize_private_key(value)
+
+    @field_validator("domain")
+    @classmethod
+    def _check_domain(cls, value: str | None) -> str | None:
+        if not value or not value.strip():
+            return None
+        return validate_domain(value)
+
+    @field_validator("ssl_email")
+    @classmethod
+    def _check_ssl_email(cls, value: str | None) -> str | None:
+        if not value or not value.strip():
+            return None
+        return validate_email(value)
+
+    def secret_values(self) -> list[str]:
+        """Return sensitive deploy config values that must always be redacted from logs."""
+        values: list[str] = []
+        if self.git_token:
+            values.append(self.git_token)
+        if self.git_deploy_key_content:
+            values.append(self.git_deploy_key_content)
+            for line in self.git_deploy_key_content.splitlines():
+                if len(line.strip()) >= 16 and "PRIVATE KEY" not in line:
+                    values.append(line.strip())
+        return values
+
+    def validate_source_requirements(self) -> None:
+        """Raise ValueError when required fields for the selected source/options are missing."""
+        if self.source_type == SOURCE_TYPE_LOCAL and not self.local_path.strip():
+            raise ValueError("local_path is required when source_type is 'local'.")
+        if self.source_type == SOURCE_TYPE_GIT and not self.git_repo_url:
+            raise ValueError("git_repo_url is required when source_type is 'git'.")
+        if self.nginx_enabled and not self.domain:
+            raise ValueError("domain is required when Nginx reverse proxy is enabled.")
+        if self.ssl_enabled and (not self.nginx_enabled or not self.domain or not self.ssl_email):
+            raise ValueError("SSL requires Nginx enabled, a valid domain, and ssl_email.")
+
+
+class TemplatePreviewRequest(BaseModel):
+    """Input to generate Dockerfile, compose.yaml, systemd unit, and Nginx templates."""
+
+    stack_id: str
+    service_name: str = "app"
+    app_port: int = Field(default=8000, ge=MIN_PORT, le=MAX_PORT)
+    vps_path: str = "/var/www/app"
+    vps_user: str = "ubuntu"
+    build_command: str = ""
+    start_command: str = ""
+    shared_items: list[str] = Field(default_factory=lambda: list(DEFAULT_SHARED_ITEMS))
+    domain: str | None = None
+    is_static: bool = False
+
+
+class TemplatePreviewResponse(BaseModel):
+    """Generated deployment templates for review/editing before deploy."""
+
+    dockerfile: str
+    compose_yaml: str
+    systemd_unit: str
+    nginx_proxy_snippet: str
+    nginx_site_config: str
+
+
+class DryRunResponse(BaseModel):
+    """Preview of redacted commands and generated files prior to executing deploy."""
+
+    commands: list[str]
+    warnings: list[str] = Field(default_factory=list)
+    generated_templates: dict[str, str] = Field(default_factory=dict)

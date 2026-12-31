@@ -25,6 +25,13 @@ _VPS_USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 _SAFE_PATH_CHARS_RE = re.compile(r"^/[A-Za-z0-9._/@+-]+$")
 _SAFE_RELPATH_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
 _SAFE_SERVICE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
+_DOMAIN_RE = re.compile(
+    r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$"
+)
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_GIT_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
+_GIT_SSH_URL_RE = re.compile(r"^(?:git@[A-Za-z0-9.-]+:[A-Za-z0-9._/-]+|ssh://[A-Za-z0-9.@:/_-]+)$")
+_RELEASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 class SecurityValidationError(ValueError):
@@ -162,6 +169,57 @@ def validate_service_name(name: str) -> str:
     cleaned = name.strip()
     if not _SAFE_SERVICE_NAME_RE.match(cleaned):
         raise SecurityValidationError(f"Invalid service name: {name!r}")
+    return cleaned
+
+
+def validate_domain(domain: str) -> str:
+    """Validate domain name used for Nginx reverse proxy and Certbot SSL."""
+    cleaned = domain.strip().lower().rstrip(".")
+    if not _DOMAIN_RE.match(cleaned):
+        raise SecurityValidationError(f"Invalid domain name: {domain!r}")
+    return cleaned
+
+
+def validate_email(email: str) -> str:
+    """Validate contact email address for Let's Encrypt Certbot."""
+    cleaned = email.strip()
+    if not _EMAIL_RE.match(cleaned) or len(cleaned) > 254:
+        raise SecurityValidationError(f"Invalid email address: {email!r}")
+    return cleaned
+
+
+def validate_git_url(url: str) -> str:
+    """Validate HTTPS or SSH Git repository URL (blocks embedded credentials & flags)."""
+    cleaned = url.strip()
+    if not cleaned or cleaned.startswith("-"):
+        raise SecurityValidationError("Invalid Git repository URL.")
+    if any(ch in cleaned for ch in ("\x00", "\n", "\r", " ", "\t")):
+        raise SecurityValidationError("Git repository URL contains illegal characters.")
+    if cleaned.startswith("https://"):
+        parsed = urlparse(cleaned)
+        if not parsed.netloc or not parsed.path or parsed.username or parsed.password:
+            raise SecurityValidationError(
+                "Use HTTPS Git URL without embedded credentials; supply git_token separately."
+            )
+        return cleaned
+    if _GIT_SSH_URL_RE.match(cleaned):
+        return cleaned
+    raise SecurityValidationError("Git URL must start with https://, git@, or ssh://.")
+
+
+def validate_git_branch(branch: str) -> str:
+    """Validate Git branch or tag name."""
+    cleaned = branch.strip()
+    if not _GIT_BRANCH_RE.match(cleaned) or ".." in cleaned or cleaned.endswith(".lock"):
+        raise SecurityValidationError(f"Invalid Git branch/tag name: {branch!r}")
+    return cleaned
+
+
+def validate_release_id(release_id: str) -> str:
+    """Validate release directory identifier before switching/deleting."""
+    cleaned = release_id.strip()
+    if not _RELEASE_ID_RE.match(cleaned) or ".." in cleaned:
+        raise SecurityValidationError(f"Invalid release ID: {release_id!r}")
     return cleaned
 
 

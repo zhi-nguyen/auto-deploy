@@ -203,6 +203,20 @@ DEFAULT_PORT_STATIC: int = 80
 # Log buffer limits
 MAX_JOB_LOG_EVENTS: int = 2000
 
+# Source types (Phase 2)
+SOURCE_TYPE_LOCAL: str = "local"
+SOURCE_TYPE_GIT: str = "git"
+
+# Nginx & Certbot paths (Phase 2)
+NGINX_SITES_AVAILABLE_DIR: str = "/etc/nginx/sites-available"
+NGINX_SITES_ENABLED_DIR: str = "/etc/nginx/sites-enabled"
+NGINX_SNIPPETS_DIR: str = "/etc/nginx/snippets"
+CERTBOT_MANAGED_MARKERS: tuple[str, ...] = ("ssl_certificate", "managed by Certbot")
+
+# Local build output defaults (Phase 2)
+ALLOWED_LOCAL_BUILD_TOOLS: frozenset[str] = frozenset({"npm", "pnpm", "yarn"})
+DEFAULT_STATIC_BUILD_DIRS: tuple[str, ...] = ("dist", "build", "out")
+
 
 def is_forbidden_root_path(path: PurePosixPath) -> bool:
     """Return True if path matches a critical system root or shallow directory."""
