@@ -9,6 +9,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api.routes_deploy import router as deploy_router
+from app.api.routes_ops import router as ops_router
 from app.api.routes_project import router as project_router
 from app.api.routes_vps import router as vps_router
 from app.api.ws_logs import router as ws_router
@@ -105,6 +106,7 @@ def create_app() -> FastAPI:
     app.include_router(vps_router)
     app.include_router(project_router)
     app.include_router(deploy_router)
+    app.include_router(ops_router)
     app.include_router(ws_router)
     if STATIC_DIR.is_dir():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
