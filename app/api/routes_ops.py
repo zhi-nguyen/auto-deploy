@@ -18,12 +18,14 @@ from app.infra.native_ops import list_releases, rollback_native_release
 from app.infra.ssh_client import AsyncSSHClient, HostKeyVerificationError, RemoteCommandError
 from app.models.connection import VPSConfig
 from app.models.job import DeployRequest
+from app.models.phase3 import MonorepoComposeRequest, MonorepoComposeResponse
 from app.models.project import (
     DryRunResponse,
     TemplatePreviewRequest,
     TemplatePreviewResponse,
 )
 from app.services.dry_run import build_dry_run_preview
+from app.services.monorepo import generate_monorepo_compose
 from app.services.template_gen import (
     generate_compose_yaml,
     generate_dockerfile,
@@ -75,6 +77,15 @@ async def dry_run_deploy(payload: DeployRequest) -> DryRunResponse:
     """Preview redacted commands and generated files without touching the VPS."""
     try:
         return build_dry_run_preview(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.post("/monorepo-compose", response_model=MonorepoComposeResponse)
+async def build_monorepo_compose(payload: MonorepoComposeRequest) -> MonorepoComposeResponse:
+    """Generate a unified multi-service compose.yaml binding app ports to 127.0.0.1."""
+    try:
+        return generate_monorepo_compose(payload)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 

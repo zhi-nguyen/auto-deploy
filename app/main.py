@@ -9,7 +9,9 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api.routes_deploy import router as deploy_router
+from app.api.routes_history import router as history_router
 from app.api.routes_ops import router as ops_router
+from app.api.routes_profiles import router as profiles_router
 from app.api.routes_project import router as project_router
 from app.api.routes_vps import router as vps_router
 from app.api.ws_logs import router as ws_router
@@ -22,6 +24,8 @@ from app.core.logger import configure_logging, get_logger
 from app.core.security import validate_host_header, verify_session_token
 from app.infra.known_hosts import KnownHostsManager
 from app.services.deploy_service import DeployService
+from app.services.history_service import HistoryService
+from app.services.profile_service import ProfileService
 
 STATIC_DIR: Path = Path(__file__).resolve().parent / "static"
 logger = get_logger(__name__)
@@ -40,9 +44,13 @@ def create_app() -> FastAPI:
     )
 
     known_hosts = KnownHostsManager(settings.resolved_known_hosts_path())
+    profile_service = ProfileService(settings.resolved_profiles_path())
+    history_service = HistoryService(settings.resolved_history_path())
     app.state.settings = settings
     app.state.known_hosts = known_hosts
-    app.state.deploy_service = DeployService(settings, known_hosts)
+    app.state.profile_service = profile_service
+    app.state.history_service = history_service
+    app.state.deploy_service = DeployService(settings, known_hosts, history_service=history_service)
 
     @app.middleware("http")
     async def loopback_host_guard(request: Request, call_next: object) -> Response:
@@ -104,6 +112,8 @@ def create_app() -> FastAPI:
         return {"status": "ok"}
 
     app.include_router(vps_router)
+    app.include_router(profiles_router)
+    app.include_router(history_router)
     app.include_router(project_router)
     app.include_router(deploy_router)
     app.include_router(ops_router)

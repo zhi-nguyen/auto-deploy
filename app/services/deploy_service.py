@@ -58,11 +58,12 @@ from app.infra.native_ops import (
     switch_current_symlink,
     write_shared_env,
 )
-from app.infra.os_adapters.debian_ubuntu import DebianUbuntuAdapter
+from app.infra.os_adapters.debian_ubuntu import DebianUbuntuAdapter, resolve_os_adapter
 from app.infra.proxy_ops import configure_nginx_site, issue_certbot_ssl
 from app.infra.ssh_client import AsyncSSHClient, HostKeyVerificationError, RemoteCommandError
 from app.infra.vps_inspector import inspect_vps
 from app.models.job import DeployJobState, DeployRequest, LogEvent, StepProgress
+from app.services.history_service import HistoryService
 from app.services.local_builder import run_local_static_build
 from app.services.lock_manager import DeployLockConflictError, TargetLockManager
 from app.services.packager import create_project_archive
@@ -128,9 +129,15 @@ class _JobRuntime:
 class DeployService:
     """Manages active/recent deploy jobs, WebSocket subscribers, and target locks."""
 
-    def __init__(self, settings: AppSettings, known_hosts: KnownHostsManager) -> None:
+    def __init__(
+        self,
+        settings: AppSettings,
+        known_hosts: KnownHostsManager,
+        history_service: HistoryService | None = None,
+    ) -> None:
         self._settings = settings
         self._known_hosts = known_hosts
+        self._history = history_service
         self._locks = TargetLockManager()
         self._jobs: dict[str, _JobRuntime] = {}
 
@@ -219,6 +226,7 @@ class DeployService:
                 runtime.set_step(current_step, STEP_STATUS_RUNNING)
                 runtime.emit(LOG_LEVEL_INFO, current_step, f"Inspecting {vps.vps_host}:{vps.vps_port}...")
                 check = await inspect_vps(ssh, vps)
+                adapter = resolve_os_adapter(check.os_id, check.os_family) or DebianUbuntuAdapter()
                 state.warnings.extend(check.warnings)
                 for w in check.warnings:
                     runtime.emit(LOG_LEVEL_WARN, current_step, w)
@@ -575,6 +583,17 @@ class DeployService:
             runtime.emit(LOG_LEVEL_ERROR, current_step, f"{safe_msg} ({type(exc).__name__})")
         finally:
             state.finished_at = _utc_now_iso()
+            if self._history is not None:
+                try:
+                    self._history.record_job(
+                        state,
+                        list(runtime.logs),
+                        stack_id=cfg.stack_id,
+                        service_name=cfg.service_name,
+                        deploy_mode=cfg.deploy_mode,
+                    )
+                except Exception:
+                    logger.warning("Failed to persist deploy history for job %s", state.job_id)
             await self._locks.release(target_key, state.job_id)
 
     async def _try_cleanup_incomplete(
