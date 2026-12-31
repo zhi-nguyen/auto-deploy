@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from fastapi import Depends, HTTPException, Request, WebSocket, status
+from fastapi import HTTPException, Request, WebSocket, status
 
-from app.core.config import AppSettings, get_settings
+from app.core.config import AppSettings
 from app.core.constants import (
     SESSION_COOKIE_NAME,
     SESSION_HEADER_NAME,
@@ -27,11 +27,9 @@ def _extract_http_token(request: Request) -> str | None:
     )
 
 
-def require_session_http(
-    request: Request,
-    settings: AppSettings = Depends(get_settings),
-) -> None:
+def require_session_http(request: Request) -> None:
     """Enforce Host, Origin (on mutating calls), and session token on HTTP API routes."""
+    settings: AppSettings = request.app.state.settings
     host_header = request.headers.get("host")
     if not validate_host_header(host_header, settings.app_port):
         raise HTTPException(
