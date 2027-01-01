@@ -333,7 +333,7 @@
           start_command: cfg.start_command,
           shared_items: cfg.shared_items,
           domain: cfg.domain,
-          is_static: cfg.stack_id === "static" || cfg.stack_id === "vite_spa",
+          is_static: (cfg.deploy_mode !== "docker") && (cfg.stack_id === "static" || cfg.stack_id === "vite_spa"),
         }),
       });
       monorepoDockerfiles = {};
@@ -420,9 +420,11 @@
     const ws = new WebSocket(`${proto}//${location.host}/ws/logs/${jobId}`);
     activeSocket = ws;
 
+    let finishedCleanly = false;
     ws.onmessage = async (event) => {
       const data = JSON.parse(event.data);
       if (data.type === "job_finished") {
+        finishedCleanly = true;
         $("btn-deploy").disabled = false;
         $("btn-cancel").disabled = true;
         setStatus(`Hoàn tất: ${data.status}`, data.status === "SUCCESS" ? "ok" : "error");
@@ -438,6 +440,15 @@
       }
     };
     ws.onerror = () => appendLog("WARN", "ws", "Mất kết nối WebSocket log.");
+    ws.onclose = async () => {
+      if (activeSocket === ws) activeSocket = null;
+      if (!finishedCleanly && activeJobId === jobId) {
+        await refreshJobStatus(jobId);
+        $("btn-deploy").disabled = false;
+        $("btn-cancel").disabled = true;
+        setStatus("Mất kết nối log", "error");
+      }
+    };
   }
 
   async function refreshJobStatus(jobId) {

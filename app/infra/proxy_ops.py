@@ -138,16 +138,25 @@ async def configure_nginx_site(
             wrote_site = True
 
         # Always validate configuration syntax before reloading Nginx; restore backup on failure.
+        sd_probe = await ssh.run_command(
+            "[ -d /run/systemd/system ] && echo YES || echo NO",
+            check=False,
+        )
+        reload_cmd = (
+            "nginx -t && nginx -s reload"
+            if sd_probe.stdout.strip() == "NO"
+            else "nginx -t && systemctl reload nginx"
+        )
         try:
             await ssh.run_command(
-                "nginx -t && systemctl reload nginx",
+                reload_cmd,
                 on_stdout=on_log,
                 on_stderr=on_log,
                 use_sudo=True,
                 cancel_event=cancel_event,
                 check=True,
             )
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             restore_cmds = [
                 f"([ -f {quote_arg(bak_snippet)} ] && mv -f {quote_arg(bak_snippet)} {quote_arg(snippet_file)} || rm -f {quote_arg(snippet_file)})"
             ]

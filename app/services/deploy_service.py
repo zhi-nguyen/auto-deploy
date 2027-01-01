@@ -44,12 +44,15 @@ from app.core.logger import get_logger
 from app.core.redactor import SecretRedactor
 from app.core.security import parse_env_secrets, quote_arg, validate_shared_relpath
 from app.infra.docker_ops import (
+    build_dockerfile_image,
     deploy_docker_compose,
-    deploy_dockerfile,
     find_compose_file_in_dir,
+    has_docker_image,
     install_docker_if_missing,
     prune_docker_images,
+    remove_docker_container,
     rollback_dockerfile_container,
+    run_dockerfile_container,
 )
 from app.infra.git_ops import clone_git_release
 from app.infra.known_hosts import KnownHostsManager
@@ -524,10 +527,17 @@ class DeployService:
                             on_log=lambda line: runtime.emit(LOG_LEVEL_INFO, current_step, line),
                         )
                     elif cfg.stack_id == STACK_DOCKERFILE:
-                        started_dockerfile = True
-                        await deploy_dockerfile(
+                        await build_dockerfile_image(
                             ssh,
                             paths["release_dir"],
+                            cfg.service_name,
+                            cancel_event=runtime.cancel_event,
+                            on_log=lambda line: runtime.emit(LOG_LEVEL_INFO, current_step, line),
+                        )
+                        _check_cancelled(runtime)
+                        started_dockerfile = True
+                        await run_dockerfile_container(
+                            ssh,
                             cfg.service_name,
                             cfg.app_port,
                             env_file_for_docker,
@@ -571,7 +581,12 @@ class DeployService:
                     switched_symlink = True
                     if cfg.start_command.strip() and cfg.stack_id not in {STACK_STATIC, STACK_VITE_SPA}:
                         runtime.emit(LOG_LEVEL_INFO, current_step, "Starting application process...")
-                        native_mode_used = await start_native_service(
+
+                        def _record_native_mode(selected_mode: str) -> None:
+                            nonlocal native_mode_used
+                            native_mode_used = selected_mode
+
+                        await start_native_service(
                             ssh,
                             vps_path=vps.vps_path,
                             vps_user=vps.vps_user,
@@ -581,6 +596,7 @@ class DeployService:
                             shared_env_path=paths["shared_env"],
                             current_link=paths["current_link"],
                             can_use_systemd=can_use_systemd,
+                            on_mode_selected=_record_native_mode,
                             cancel_event=runtime.cancel_event,
                             on_log=lambda line: runtime.emit(LOG_LEVEL_INFO, current_step, line),
                         )
@@ -819,20 +835,29 @@ class DeployService:
                             f"Auto-rolled back Docker Compose stack to {prev_release_dir}.",
                         )
                 elif started_dockerfile:
-                    await rollback_dockerfile_container(
-                        ssh,
-                        cfg.service_name,  # type: ignore[attr-defined]
-                        cfg.app_port,  # type: ignore[attr-defined]
-                        env_file=env_file_for_docker,
-                        shared_items=cfg.shared_items,  # type: ignore[attr-defined]
-                        shared_dir=shared_dir,
-                    )
-                    rolled_back = True
-                    runtime.emit(
-                        LOG_LEVEL_WARN,
-                        "rollback",
-                        f"Auto-rolled back Docker container '{cfg.service_name}' to ':prev'.",  # type: ignore[attr-defined]
-                    )
+                    prev_image = f"{cfg.service_name}:prev"  # type: ignore[attr-defined]
+                    if await has_docker_image(ssh, prev_image):
+                        await rollback_dockerfile_container(
+                            ssh,
+                            cfg.service_name,  # type: ignore[attr-defined]
+                            cfg.app_port,  # type: ignore[attr-defined]
+                            env_file=env_file_for_docker,
+                            shared_items=cfg.shared_items,  # type: ignore[attr-defined]
+                            shared_dir=shared_dir,
+                        )
+                        rolled_back = True
+                        runtime.emit(
+                            LOG_LEVEL_WARN,
+                            "rollback",
+                            f"Auto-rolled back Docker container '{cfg.service_name}' to ':prev'.",  # type: ignore[attr-defined]
+                        )
+                    else:
+                        await remove_docker_container(ssh, cfg.service_name)  # type: ignore[attr-defined]
+                        runtime.emit(
+                            LOG_LEVEL_WARN,
+                            "cleanup",
+                            f"Removed failed Docker container '{cfg.service_name}' (no ':prev' image yet).",  # type: ignore[attr-defined]
+                        )
 
                 # Never delete a release directory whose Compose containers may still reference it.
                 if release_dir and (rolled_back or (not switched_symlink and not started_docker_compose)):

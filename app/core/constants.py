@@ -66,6 +66,10 @@ NON_SECRET_ENV_VALUES: frozenset[str] = frozenset(
         "false",
         "null",
         "none",
+        "dev",
+        "prod",
+        "stage",
+        "test",
         "development",
         "production",
         "staging",
@@ -82,6 +86,32 @@ NON_SECRET_ENV_VALUES: frozenset[str] = frozenset(
         "critical",
         "utf-8",
         "utf8",
+    }
+)
+NON_SECRET_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "APP_NAME",
+        "APP_ENV",
+        "NODE_ENV",
+        "ENV",
+        "ENVIRONMENT",
+        "LOG_LEVEL",
+        "HOST",
+        "PORT",
+        "HOST_NAME",
+        "HOSTNAME",
+        "TZ",
+        "TIMEZONE",
+        "LANG",
+        "LC_ALL",
+        "DEBUG",
+        "WORKERS",
+        "THREADS",
+        "PUBLIC_URL",
+        "SITE_URL",
+        "BASE_URL",
+        "DOMAIN",
+        "FRONTEND_URL",
     }
 )
 

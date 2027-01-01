@@ -122,6 +122,7 @@ class AsyncSSHClient:
         self._keepalive_interval = keepalive_interval
         self._conn: asyncssh.SSHClientConnection | None = None
         self._active_process: asyncssh.SSHClientProcess[str] | None = None
+        self._active_use_pty: bool = False
         self.host_fingerprint: HostFingerprintInfo | None = None
 
     async def __aenter__(self) -> AsyncSSHClient:
@@ -197,7 +198,7 @@ class AsyncSSHClient:
         if proc is None:
             return
         try:
-            if getattr(proc, "_term_type", None) and proc.stdin is not None:
+            if self._active_use_pty and proc.stdin is not None:
                 proc.stdin.write("\x03")
         except (OSError, asyncssh.Error):
             pass
@@ -281,6 +282,7 @@ class AsyncSSHClient:
             errors="replace",
         )
         self._active_process = proc
+        self._active_use_pty = use_pty
 
         cancelled = False
 
@@ -321,6 +323,7 @@ class AsyncSSHClient:
             raise
         finally:
             self._active_process = None
+            self._active_use_pty = False
             if watcher_task is not None:
                 watcher_task.cancel()
                 try:

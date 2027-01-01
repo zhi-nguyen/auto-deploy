@@ -211,6 +211,83 @@ async def deploy_docker_compose(
     )
 
 
+async def has_docker_image(ssh: AsyncSSHClient, image_ref: str) -> bool:
+    """Return True if the specified Docker image tag exists locally on the VPS."""
+    res = await ssh.run_command(
+        f"docker image inspect {quote_arg(image_ref)} >/dev/null 2>&1 && echo YES || echo NO",
+        check=False,
+    )
+    return "YES" in res.stdout
+
+
+async def remove_docker_container(ssh: AsyncSSHClient, service_name: str) -> None:
+    """Force-remove a Docker container if it exists."""
+    safe_name = validate_service_name(service_name)
+    await ssh.run_command(
+        f"docker rm -f {quote_arg(safe_name)} >/dev/null 2>&1 || true",
+        check=False,
+    )
+
+
+async def build_dockerfile_image(
+    ssh: AsyncSSHClient,
+    workdir: str,
+    service_name: str,
+    *,
+    cancel_event: asyncio.Event | None = None,
+    on_log: Callable[[str], None] | None = None,
+) -> None:
+    """Tag previous ':latest' image as ':prev' (if present) and build the new image."""
+    safe_name = validate_service_name(service_name)
+    image_latest = f"{safe_name}:latest"
+    image_prev = f"{safe_name}:{DOCKER_PREV_TAG_SUFFIX}"
+    cmd = (
+        f"cd {quote_arg(workdir)} && "
+        f"(docker image inspect {quote_arg(image_latest)} >/dev/null 2>&1 "
+        f"&& docker tag {quote_arg(image_latest)} {quote_arg(image_prev)} || true) && "
+        f"docker build -t {quote_arg(image_latest)} ."
+    )
+    await ssh.run_command(
+        cmd,
+        on_stdout=on_log,
+        on_stderr=on_log,
+        cancel_event=cancel_event,
+        check=True,
+    )
+
+
+async def run_dockerfile_container(
+    ssh: AsyncSSHClient,
+    service_name: str,
+    app_port: int,
+    env_file: str | None,
+    *,
+    shared_items: list[str] | None = None,
+    shared_dir: str | None = None,
+    cancel_event: asyncio.Event | None = None,
+    on_log: Callable[[str], None] | None = None,
+) -> None:
+    """Replace any existing container with the newly built ':latest' image."""
+    safe_name = validate_service_name(service_name)
+    image_latest = f"{safe_name}:latest"
+    env_flag = f"--env-file {quote_arg(env_file)} " if env_file else ""
+    vol_flags = _build_volume_flags(shared_items, shared_dir)
+    # Bind published port to 127.0.0.1 to avoid bypassing ufw via iptables.
+    port_binding = f"127.0.0.1:{int(app_port)}:{int(app_port)}"
+    cmd = (
+        f"(docker rm -f {quote_arg(safe_name)} >/dev/null 2>&1 || true) && "
+        f"docker run -d --name {quote_arg(safe_name)} --restart unless-stopped "
+        f"{env_flag}{vol_flags}-p {quote_arg(port_binding)} {quote_arg(image_latest)}"
+    )
+    await ssh.run_command(
+        cmd,
+        on_stdout=on_log,
+        on_stderr=on_log,
+        cancel_event=cancel_event,
+        check=True,
+    )
+
+
 async def deploy_dockerfile(
     ssh: AsyncSSHClient,
     workdir: str,
@@ -224,27 +301,20 @@ async def deploy_dockerfile(
     on_log: Callable[[str], None] | None = None,
 ) -> None:
     """Build a Dockerfile image (preserving previous tag for rollback) and run container."""
-    safe_name = validate_service_name(service_name)
-    image_latest = f"{safe_name}:latest"
-    image_prev = f"{safe_name}:{DOCKER_PREV_TAG_SUFFIX}"
-    env_flag = f"--env-file {quote_arg(env_file)} " if env_file else ""
-    vol_flags = _build_volume_flags(shared_items, shared_dir)
-    # Bind published port to 127.0.0.1 to avoid bypassing ufw via iptables.
-    port_binding = f"127.0.0.1:{int(app_port)}:{int(app_port)}"
-
-    cmd = (
-        f"cd {quote_arg(workdir)} && "
-        f"(docker image inspect {quote_arg(image_latest)} >/dev/null 2>&1 "
-        f"&& docker tag {quote_arg(image_latest)} {quote_arg(image_prev)} || true) && "
-        f"docker build -t {quote_arg(image_latest)} . && "
-        f"(docker rm -f {quote_arg(safe_name)} >/dev/null 2>&1 || true) && "
-        f"docker run -d --name {quote_arg(safe_name)} --restart unless-stopped "
-        f"{env_flag}{vol_flags}-p {quote_arg(port_binding)} {quote_arg(image_latest)}"
-    )
-    await ssh.run_command(
-        cmd,
-        on_stdout=on_log,
-        on_stderr=on_log,
+    await build_dockerfile_image(
+        ssh,
+        workdir,
+        service_name,
         cancel_event=cancel_event,
-        check=True,
+        on_log=on_log,
+    )
+    await run_dockerfile_container(
+        ssh,
+        service_name,
+        app_port,
+        env_file,
+        shared_items=shared_items,
+        shared_dir=shared_dir,
+        cancel_event=cancel_event,
+        on_log=on_log,
     )

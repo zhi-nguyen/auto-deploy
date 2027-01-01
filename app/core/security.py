@@ -17,6 +17,7 @@ from urllib.parse import urlparse
 
 from app.core.constants import (
     ALLOWED_LOOPBACK_HOSTS,
+    NON_SECRET_ENV_KEYS,
     NON_SECRET_ENV_VALUES,
     SENSITIVE_ENV_KEY_MARKERS,
     is_forbidden_root_path,
@@ -262,6 +263,8 @@ def parse_env_secrets(env_content: str) -> list[str]:
             continue
         is_sensitive_key = any(marker in key_upper for marker in SENSITIVE_ENV_KEY_MARKERS)
         if not is_sensitive_key:
+            if key_upper in NON_SECRET_ENV_KEYS:
+                continue
             lowered = cleaned.lower()
             if lowered in NON_SECRET_ENV_VALUES:
                 continue

@@ -22,6 +22,8 @@ from app.core.security import (
     validate_git_url,
     validate_service_name,
     validate_shared_relpath,
+    validate_vps_path,
+    validate_vps_user,
 )
 
 
@@ -220,6 +222,16 @@ class TemplatePreviewRequest(BaseModel):
     shared_items: list[str] = Field(default_factory=lambda: list(DEFAULT_SHARED_ITEMS))
     domain: str | None = None
     is_static: bool = False
+
+    @field_validator("vps_path")
+    @classmethod
+    def _check_vps_path(cls, value: str) -> str:
+        return validate_vps_path(value)
+
+    @field_validator("vps_user")
+    @classmethod
+    def _check_vps_user(cls, value: str) -> str:
+        return validate_vps_user(value)
 
 
 class TemplatePreviewResponse(BaseModel):

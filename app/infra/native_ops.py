@@ -117,7 +117,8 @@ async def link_shared_items(
         if rel == ENV_FILENAME:
             seed_copy = (
                 f"([ ! -s {quote_arg(src)} ] && [ -f {quote_arg(dst)} ] "
-                f"&& [ ! -L {quote_arg(dst)} ] && cp -p {quote_arg(dst)} {quote_arg(src)} || true)"
+                f"&& [ ! -L {quote_arg(dst)} ] && cp -p {quote_arg(dst)} {quote_arg(src)} "
+                f"&& chmod {oct(POSIX_ENV_FILE_MODE)[2:]} {quote_arg(src)} || true)"
             )
         else:
             # Copy non-existing seed files into shared/ before replacing dst with symlink.
@@ -263,6 +264,7 @@ async def start_native_service(
     shared_env_path: str,
     current_link: str,
     can_use_systemd: bool = False,
+    on_mode_selected: Callable[[str], None] | None = None,
     cancel_event: asyncio.Event | None = None,
     on_log: Callable[[str], None] | None = None,
 ) -> str:
@@ -278,6 +280,8 @@ async def start_native_service(
         use_systemd = "YES" in probe.stdout
 
     if use_systemd:
+        if on_mode_selected:
+            on_mode_selected("systemd")
         unit_name = systemd_unit_name(safe_name)
         unit_path = posixpath.join("/etc/systemd/system", unit_name)
         unit_content = generate_systemd_unit(
@@ -314,6 +318,8 @@ async def start_native_service(
             on_log(f"Started native app via systemd unit '{unit_name}'.")
         return "systemd"
 
+    if on_mode_selected:
+        on_mode_selected("pidfile")
     await stop_native_pid_service(
         ssh,
         shared_dir,
@@ -324,15 +330,32 @@ async def start_native_service(
     pids_dir = posixpath.join(shared_dir, PIDS_DIR_NAME)
     pid_file = posixpath.join(pids_dir, f"{safe_name}.pid")
     log_file = posixpath.join(shared_dir, "logs", f"{safe_name}.log")
-    wrapped_cmd = (
-        f"set -a; [ -f {quote_arg(shared_env_path)} ] && . {quote_arg(shared_env_path)}; set +a; "
-        f"{start_command}"
+    # Parse .env literally (no shell eval) so spaces, '&', or '$' in values never break startup.
+    env_loader = (
+        f"if [ -f {quote_arg(shared_env_path)} ]; then "
+        "while IFS= read -r _ad_line || [ -n \"$_ad_line\" ]; do "
+        "case \"$_ad_line\" in ''|'#'*) continue ;; esac; "
+        "_ad_line=\"${_ad_line#export }\"; "
+        "case \"$_ad_line\" in *=*) ;; *) continue ;; esac; "
+        "_ad_k=\"${_ad_line%%=*}\"; _ad_v=\"${_ad_line#*=}\"; "
+        "_ad_k=\"${_ad_k%\"${_ad_k##*[![:space:]]}\"}\"; "
+        "_ad_k=\"${_ad_k#\"${_ad_k%%[![:space:]]*}\"}\"; "
+        "case \"$_ad_v\" in "
+        "\\\"*\\\") _ad_v=\"${_ad_v#\\\"}\"; _ad_v=\"${_ad_v%\\\"}\" ;; "
+        "\\'*\\') _ad_v=\"${_ad_v#\\'}\"; _ad_v=\"${_ad_v%\\'}\" ;; "
+        "esac; "
+        "case \"$_ad_k\" in [A-Za-z_]*[!A-Za-z0-9_]*|'') continue ;; "
+        "[A-Za-z_]*) export \"$_ad_k=$_ad_v\" ;; esac; "
+        f"done < {quote_arg(shared_env_path)}; fi"
     )
+    wrapped_cmd = f"{env_loader}; {start_command}"
+    # Group backgrounding in braces so $! captures the setsid leader PID (PGID), not a subshell.
     start_cmd = (
         f"mkdir -p {quote_arg(posixpath.dirname(log_file))} {quote_arg(pids_dir)} && "
         f"cd {quote_arg(current_link)} && "
-        f"setsid bash -lc {quote_arg(wrapped_cmd)} >> {quote_arg(log_file)} 2>&1 < /dev/null & "
-        f"NEW_PID=$!; echo \"$NEW_PID\" > {quote_arg(pid_file)}; "
+        f"{{ setsid bash -lc {quote_arg(wrapped_cmd)} >> {quote_arg(log_file)} 2>&1 < /dev/null & "
+        "NEW_PID=$!; }; "
+        f"echo \"$NEW_PID\" > {quote_arg(pid_file)}; "
         "sleep 1; "
         "kill -0 \"$NEW_PID\" 2>/dev/null || "
         f"(echo \"Process failed immediately on startup. Check {log_file}\" >&2; exit 1)"
@@ -428,19 +451,21 @@ async def prune_old_releases(
 ) -> list[str]:
     """Delete releases beyond max_keep while protecting current and skipping invalid folder names."""
     releases, current_id = await list_releases(ssh, vps_path)
-    keep = set(releases[: max(1, max_keep)])
+    valid_releases: list[str] = []
+    for rel_id in releases:
+        try:
+            valid_releases.append(validate_release_id(rel_id))
+        except SecurityValidationError:
+            if on_log:
+                on_log(f"Skipping non-standard entry in releases/: {rel_id!r}")
+
+    keep = set(valid_releases[: max(1, max_keep)])
     if current_id:
         keep.add(current_id)
 
     removed: list[str] = []
-    for rel_id in releases:
-        if rel_id in keep:
-            continue
-        try:
-            safe_id = validate_release_id(rel_id)
-        except SecurityValidationError:
-            if on_log:
-                on_log(f"Skipping non-standard entry in releases/: {rel_id!r}")
+    for safe_id in valid_releases:
+        if safe_id in keep:
             continue
         target_dir = ensure_safe_subpath(
             vps_path,

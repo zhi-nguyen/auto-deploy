@@ -478,3 +478,158 @@ def test_monorepo_compose_uses_parent_shared_env_and_port_8080(tmp_path: Path) -
     assert '"127.0.0.1:8080:80"' in mono.compose_yaml
     assert "container_name:" not in mono.compose_yaml
     assert "127.0.0.1" not in mono.dockerfiles["backend/Dockerfile"]
+
+
+def test_parse_env_secrets_skips_short_env_names_and_metadata_keys() -> None:
+    env_text = (
+        "NODE_ENV=prod\n"
+        "APP_NAME=myapp\n"
+        "LOG_LEVEL=debug\n"
+        "BASE_URL=https://example.com\n"
+        "APP_SECRET_KEY=real-secret-999\n"
+    )
+    secrets = parse_env_secrets(env_text)
+    assert "prod" not in secrets
+    assert "myapp" not in secrets
+    assert "https://example.com" not in secrets
+    assert "real-secret-999" in secrets
+
+
+async def test_native_start_sets_mode_before_failure_and_uses_safe_setsid_and_chmod() -> None:
+    seen_modes: list[str] = []
+    ssh_fail = RecordingSSH(
+        responses={"systemctl": CommandResult(0, "YES", "")},
+        fail_on="systemctl is-active",
+    )
+    with pytest.raises(RemoteCommandError):
+        await start_native_service(
+            ssh_fail,  # type: ignore[arg-type]
+            vps_path="/srv/apps/a",
+            vps_user="ubuntu",
+            service_name="api",
+            start_command="uvicorn app.main:app --port 8000",
+            shared_dir="/srv/apps/a/shared",
+            shared_env_path="/srv/apps/a/shared/.env",
+            current_link="/srv/apps/a/current",
+            can_use_systemd=True,
+            on_mode_selected=seen_modes.append,
+        )
+    assert seen_modes == ["systemd"]
+
+    ssh_pid = RecordingSSH(responses={"systemctl": CommandResult(0, "NO", "")})
+    await start_native_service(
+        ssh_pid,  # type: ignore[arg-type]
+        vps_path="/srv/apps/a",
+        vps_user="ubuntu",
+        service_name="api",
+        start_command="uvicorn app.main:app --port 8000",
+        shared_dir="/srv/apps/a/shared",
+        shared_env_path="/srv/apps/a/shared/.env",
+        current_link="/srv/apps/a/current",
+        can_use_systemd=False,
+    )
+    launch_cmd = next(c for c in ssh_pid.commands if "setsid" in c)
+    assert "{ setsid bash -lc" in launch_cmd
+    assert " && setsid " not in launch_cmd
+    assert "NEW_PID=$!; }" in launch_cmd
+
+    ssh_link = RecordingSSH()
+    await link_shared_items(
+        ssh_link,  # type: ignore[arg-type]
+        "/srv/apps/a",
+        "/srv/apps/a/releases/r1",
+        "/srv/apps/a/shared",
+        [".env"],
+    )
+    assert "chmod 600" in ssh_link.commands[0]
+
+
+async def test_prune_filters_invalid_dirs_before_max_keep() -> None:
+    ssh = RecordingSSH(
+        responses={
+            "__CUR__=": CommandResult(
+                0,
+                "__CUR__=/srv/apps/a/releases/20261231_100003_aaaaaa\n"
+                "zzz backup (copy)\n20261231_100003_aaaaaa\n20261231_100002_bbbbbb\n20261231_100001_cccccc\n",
+                "",
+            )
+        }
+    )
+    removed = await prune_old_releases(ssh, "/srv/apps/a", max_keep=2)  # type: ignore[arg-type]
+    assert removed == ["20261231_100001_cccccc"]
+
+
+async def test_nginx_restores_backup_on_cancelled_error() -> None:
+    class CancelOnTestSSH:
+        def __init__(self) -> None:
+            self.commands: list[str] = []
+
+        async def run_command(self, cmd: str, **_kw: object) -> CommandResult:
+            self.commands.append(cmd)
+            if "command -v nginx" in cmd:
+                return CommandResult(0, "OK", "")
+            if "nginx -t" in cmd:
+                raise asyncio.CancelledError("cancelled")
+            return CommandResult(0, "", "")
+
+        async def upload_bytes(self, *_a: object, **_kw: object) -> None:
+            pass
+
+    ssh = CancelOnTestSSH()
+    with pytest.raises(asyncio.CancelledError):
+        await configure_nginx_site(ssh, DebianUbuntuAdapter(), "app.example.com", 8000)  # type: ignore[arg-type]
+    assert any("mv -f" in c and ".autodeploy.bak" in c for c in ssh.commands)
+
+
+def test_preview_templates_rejects_protected_vps_path(tmp_path: Path) -> None:
+    app = create_app()
+    settings = AppSettings(
+        _env_file=None,
+        app_host="127.0.0.1",
+        app_port=8765,
+        app_session_token="tok-prev",
+        known_hosts_path=str(tmp_path / "known_hosts"),
+    )
+    app.state.settings = settings
+    app.state.known_hosts = KnownHostsManager(tmp_path / "known_hosts")
+    client = TestClient(app, base_url="http://127.0.0.1:8765")
+    resp = client.post(
+        "/api/ops/preview-templates",
+        headers={SESSION_HEADER_NAME: "tok-prev"},
+        json={"stack_id": "python_fastapi", "vps_path": "/etc", "vps_user": "ubuntu"},
+    )
+    assert resp.status_code == 422
+
+
+def test_ssh_client_tracks_active_use_pty_flag() -> None:
+    from app.infra.ssh_client import AsyncSSHClient
+
+    vps = VPSConfig(
+        vps_host="203.0.113.10",
+        vps_user="ubuntu",
+        vps_path="/srv/apps/a",
+        ssh_key_path="id_ed25519",
+    )
+    client = AsyncSSHClient(vps, KnownHostsManager(Path("data/known_hosts")))
+    assert client._active_use_pty is False
+
+
+def test_dockerfile_split_build_and_run_helpers() -> None:
+    from app.infra.docker_ops import build_dockerfile_image, run_dockerfile_container
+
+    ssh = RecordingSSH()
+    asyncio.run(build_dockerfile_image(ssh, "/srv/apps/a/releases/r1", "api"))  # type: ignore[arg-type]
+    assert "docker build -t api:latest ." in ssh.commands[-1]
+    assert "docker run" not in ssh.commands[-1]
+    asyncio.run(
+        run_dockerfile_container(
+            ssh,  # type: ignore[arg-type]
+            "api",
+            8000,
+            "/srv/apps/a/shared/.env",
+            shared_items=[".env", "data"],
+            shared_dir="/srv/apps/a/shared",
+        )
+    )
+    assert "docker run -d" in ssh.commands[-1]
+    assert "-v /srv/apps/a/shared/data:/app/data" in ssh.commands[-1]
