@@ -39,6 +39,81 @@ WEB_PORTS_TO_CHECK: tuple[int, ...] = (80, 443)
 # Secret redaction
 REDACTED_PLACEHOLDER: str = "***REDACTED***"
 MIN_SECRET_MASK_LENGTH: int = 4
+SENSITIVE_ENV_KEY_MARKERS: tuple[str, ...] = (
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "PASS",
+    "TOKEN",
+    "KEY",
+    "CREDENTIAL",
+    "AUTH",
+    "DATABASE_URL",
+    "REDIS_URL",
+    "DSN",
+    "PRIVATE",
+    "CERT",
+    "SALT",
+    "SIGNATURE",
+    "WEBHOOK",
+    "BEARER",
+    "COOKIE",
+    "SESSION",
+)
+NON_SECRET_ENV_VALUES: frozenset[str] = frozenset(
+    {
+        "true",
+        "false",
+        "null",
+        "none",
+        "dev",
+        "prod",
+        "stage",
+        "test",
+        "development",
+        "production",
+        "staging",
+        "testing",
+        "local",
+        "localhost",
+        "0.0.0.0",
+        "127.0.0.1",
+        "info",
+        "debug",
+        "warn",
+        "warning",
+        "error",
+        "critical",
+        "utf-8",
+        "utf8",
+    }
+)
+NON_SECRET_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "APP_NAME",
+        "APP_ENV",
+        "NODE_ENV",
+        "ENV",
+        "ENVIRONMENT",
+        "LOG_LEVEL",
+        "HOST",
+        "PORT",
+        "HOST_NAME",
+        "HOSTNAME",
+        "TZ",
+        "TIMEZONE",
+        "LANG",
+        "LC_ALL",
+        "DEBUG",
+        "WORKERS",
+        "THREADS",
+        "PUBLIC_URL",
+        "SITE_URL",
+        "BASE_URL",
+        "DOMAIN",
+        "FRONTEND_URL",
+    }
+)
 
 # Packaging defaults (Windows -> Linux)
 ARCHIVE_GZIP_COMPRESS_LEVEL: int = 6
@@ -71,6 +146,9 @@ DEFAULT_IGNORE_PATTERNS: tuple[str, ...] = (
     "*.zip",
     ".env",
     ".env.*",
+    "!.env.example",
+    "!.env.sample",
+    "!.env.template",
 )
 TEXT_LF_EXTENSIONS: frozenset[str] = frozenset(
     {
@@ -112,9 +190,14 @@ RELEASES_DIR_NAME: str = "releases"
 SHARED_DIR_NAME: str = "shared"
 CURRENT_SYMLINK_NAME: str = "current"
 ENV_FILENAME: str = ".env"
+PIDS_DIR_NAME: str = "pids"
 DEFAULT_SHARED_ITEMS: tuple[str, ...] = (".env", "data", "media", "logs")
 DEFAULT_MAX_RELEASES_TO_KEEP: int = 5
 DOCKER_PREV_TAG_SUFFIX: str = "prev"
+DOCKER_INTERNAL_BIND_HOST: str = "0.0.0.0"
+DEFAULT_DOCKER_STATIC_HOST_PORT: int = 8080
+SYSTEMD_UNIT_PREFIX: str = "autodeploy-"
+MAX_JOBS_RETAINED: int = 100
 
 # Forbidden destructive target paths
 FORBIDDEN_VPS_ROOT_PATHS: frozenset[str] = frozenset(
@@ -211,8 +294,11 @@ SOURCE_TYPE_GIT: str = "git"
 # Nginx & Certbot paths (Phase 2)
 NGINX_SITES_AVAILABLE_DIR: str = "/etc/nginx/sites-available"
 NGINX_SITES_ENABLED_DIR: str = "/etc/nginx/sites-enabled"
+NGINX_CONFD_DIR: str = "/etc/nginx/conf.d"
 NGINX_SNIPPETS_DIR: str = "/etc/nginx/snippets"
+MAX_NGINX_SNIPPET_DOMAIN_LEN: int = 64
 CERTBOT_MANAGED_MARKERS: tuple[str, ...] = ("ssl_certificate", "managed by Certbot")
+RESERVED_NGINX_PORTS: frozenset[int] = frozenset({80, 443})
 
 # Local build output defaults (Phase 2)
 ALLOWED_LOCAL_BUILD_TOOLS: frozenset[str] = frozenset({"npm", "pnpm", "yarn"})

@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import asyncio
 import posixpath
+import uuid
 from collections.abc import Callable
 
 from app.core.constants import (
     CERTBOT_MANAGED_MARKERS,
+    NGINX_CONFD_DIR,
     NGINX_SITES_AVAILABLE_DIR,
     NGINX_SITES_ENABLED_DIR,
+    OS_FAMILY_RHEL,
     POSIX_FILE_MODE,
 )
 from app.core.security import quote_arg, validate_domain, validate_email
@@ -50,8 +53,14 @@ async def configure_nginx_site(
     """
     safe_domain = validate_domain(domain)
     snippet_file = nginx_snippet_path(safe_domain)
-    site_available = posixpath.join(NGINX_SITES_AVAILABLE_DIR, safe_domain)
-    site_enabled = posixpath.join(NGINX_SITES_ENABLED_DIR, safe_domain)
+    is_rhel = adapter.family == OS_FAMILY_RHEL
+    if is_rhel:
+        site_filename = posixpath.basename(snippet_file)
+        site_available = posixpath.join(NGINX_CONFD_DIR, site_filename)
+        site_enabled: str | None = None
+    else:
+        site_available = posixpath.join(NGINX_SITES_AVAILABLE_DIR, safe_domain)
+        site_enabled = posixpath.join(NGINX_SITES_ENABLED_DIR, safe_domain)
 
     # Install Nginx if absent.
     check_nginx = await ssh.run_command(
@@ -70,58 +79,107 @@ async def configure_nginx_site(
             check=True,
         )
 
-    # Update only the dedicated include snippet.
-    snippet_content = generate_nginx_proxy_snippet(
-        app_port,
-        is_static=is_static,
-        static_root=static_root,
-    )
-    tmp_snippet = f"/tmp/autodeploy-snip-{safe_domain}.conf"
-    await ssh.upload_bytes(snippet_content.encode("utf-8"), tmp_snippet, mode=POSIX_FILE_MODE)
-    await ssh.run_command(
-        f"install -d -m 0755 {quote_arg(posixpath.dirname(snippet_file))} && "
-        f"mv -f {quote_arg(tmp_snippet)} {quote_arg(snippet_file)}",
-        use_sudo=True,
-        cancel_event=cancel_event,
-        check=True,
-    )
-
-    existing_res = await ssh.run_command(
-        f"cat {quote_arg(site_available)} 2>/dev/null || true",
-        use_sudo=True,
-        check=False,
-    )
-    existing_text = existing_res.stdout
+    suffix = uuid.uuid4().hex[:10]
+    tmp_snippet = f"/tmp/autodeploy-snip-{suffix}.conf"
+    tmp_site = f"/tmp/autodeploy-site-{suffix}.conf"
+    bak_snippet = f"{snippet_file}.autodeploy.bak"
+    bak_site = f"{site_available}.autodeploy.bak"
+    wrote_site = False
     preserved_ssl = False
 
-    if existing_text.strip() and is_certbot_managed(existing_text):
-        preserved_ssl = True
-        if on_log:
-            on_log(
-                f"Existing Certbot/SSL config detected at {site_available} — "
-                "preserving SSL directives (updated snippet only)."
-            )
-    else:
-        site_content = generate_nginx_site_config(safe_domain, snippet_file)
-        tmp_site = f"/tmp/autodeploy-site-{safe_domain}.conf"
-        await ssh.upload_bytes(site_content.encode("utf-8"), tmp_site, mode=POSIX_FILE_MODE)
+    try:
+        # Update only the dedicated include snippet after backing up the previous version.
+        snippet_content = generate_nginx_proxy_snippet(
+            app_port,
+            is_static=is_static,
+            static_root=static_root,
+        )
+        await ssh.upload_bytes(snippet_content.encode("utf-8"), tmp_snippet, mode=POSIX_FILE_MODE)
         await ssh.run_command(
-            f"mv -f {quote_arg(tmp_site)} {quote_arg(site_available)} && "
-            f"ln -sfn {quote_arg(site_available)} {quote_arg(site_enabled)}",
+            f"install -d -m 0755 {quote_arg(posixpath.dirname(snippet_file))} && "
+            f"([ -f {quote_arg(snippet_file)} ] && cp -p {quote_arg(snippet_file)} {quote_arg(bak_snippet)} || rm -f {quote_arg(bak_snippet)}) && "
+            f"install -m 0644 -o root -g root {quote_arg(tmp_snippet)} {quote_arg(snippet_file)}",
             use_sudo=True,
             cancel_event=cancel_event,
             check=True,
         )
 
-    # Always validate configuration syntax before reloading Nginx.
-    await ssh.run_command(
-        "nginx -t && systemctl reload nginx",
-        on_stdout=on_log,
-        on_stderr=on_log,
-        use_sudo=True,
-        cancel_event=cancel_event,
-        check=True,
-    )
+        existing_res = await ssh.run_command(
+            f"cat {quote_arg(site_available)} 2>/dev/null || true",
+            use_sudo=True,
+            check=False,
+        )
+        existing_text = existing_res.stdout
+
+        if existing_text.strip() and is_certbot_managed(existing_text):
+            preserved_ssl = True
+            if on_log:
+                on_log(
+                    f"Existing Certbot/SSL config detected at {site_available} — "
+                    "preserving SSL directives (updated snippet only)."
+                )
+        else:
+            site_content = generate_nginx_site_config(safe_domain, snippet_file)
+            await ssh.upload_bytes(site_content.encode("utf-8"), tmp_site, mode=POSIX_FILE_MODE)
+            link_cmd = (
+                f" && ln -sfn {quote_arg(site_available)} {quote_arg(site_enabled)}"
+                if site_enabled
+                else ""
+            )
+            await ssh.run_command(
+                f"install -d -m 0755 {quote_arg(posixpath.dirname(site_available))} && "
+                f"([ -f {quote_arg(site_available)} ] && cp -p {quote_arg(site_available)} {quote_arg(bak_site)} || rm -f {quote_arg(bak_site)}) && "
+                f"install -m 0644 -o root -g root {quote_arg(tmp_site)} {quote_arg(site_available)}"
+                f"{link_cmd}",
+                use_sudo=True,
+                cancel_event=cancel_event,
+                check=True,
+            )
+            wrote_site = True
+
+        # Always validate configuration syntax before reloading Nginx; restore backup on failure.
+        sd_probe = await ssh.run_command(
+            "[ -d /run/systemd/system ] && echo YES || echo NO",
+            check=False,
+        )
+        reload_cmd = (
+            "nginx -t && nginx -s reload"
+            if sd_probe.stdout.strip() == "NO"
+            else "nginx -t && systemctl reload nginx"
+        )
+        try:
+            await ssh.run_command(
+                reload_cmd,
+                on_stdout=on_log,
+                on_stderr=on_log,
+                use_sudo=True,
+                cancel_event=cancel_event,
+                check=True,
+            )
+        except (Exception, asyncio.CancelledError):
+            restore_cmds = [
+                f"([ -f {quote_arg(bak_snippet)} ] && mv -f {quote_arg(bak_snippet)} {quote_arg(snippet_file)} || rm -f {quote_arg(snippet_file)})"
+            ]
+            if wrote_site:
+                unlink_cmd = f" && rm -f {quote_arg(site_enabled)}" if site_enabled else ""
+                restore_cmds.append(
+                    f"([ -f {quote_arg(bak_site)} ] && mv -f {quote_arg(bak_site)} {quote_arg(site_available)} || (rm -f {quote_arg(site_available)}{unlink_cmd}))"
+                )
+            await ssh.run_command(" && ".join(restore_cmds), use_sudo=True, check=False)
+            if on_log:
+                on_log("Nginx config test failed — restored previous Nginx config backup.")
+            raise
+
+        await ssh.run_command(
+            f"rm -f {quote_arg(bak_snippet)} {quote_arg(bak_site)}",
+            use_sudo=True,
+            check=False,
+        )
+    finally:
+        await ssh.run_command(
+            f"rm -f {quote_arg(tmp_snippet)} {quote_arg(tmp_site)}",
+            check=False,
+        )
     if on_log:
         on_log(f"Nginx configured and reloaded for {safe_domain}.")
     return preserved_ssl

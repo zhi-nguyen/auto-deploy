@@ -15,7 +15,13 @@ import shlex
 from pathlib import PurePosixPath
 from urllib.parse import urlparse
 
-from app.core.constants import ALLOWED_LOOPBACK_HOSTS, is_forbidden_root_path
+from app.core.constants import (
+    ALLOWED_LOOPBACK_HOSTS,
+    NON_SECRET_ENV_KEYS,
+    NON_SECRET_ENV_VALUES,
+    SENSITIVE_ENV_KEY_MARKERS,
+    is_forbidden_root_path,
+)
 
 _HOSTNAME_RE = re.compile(
     r"^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*"
@@ -239,16 +245,30 @@ def normalize_private_key(raw_key: str) -> str:
 
 
 def parse_env_secrets(env_content: str) -> list[str]:
-    """Extract non-empty secret values from .env text for log redaction."""
+    """Extract likely secret values from .env text without over-masking ordinary config."""
     secrets: list[str] = []
     for raw_line in env_content.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
-        _, value = line.split("=", 1)
+        raw_key, value = line.split("=", 1)
+        key = raw_key.strip()
+        if key.startswith("export "):
+            key = key[len("export ") :].strip()
+        key_upper = key.upper()
         cleaned = value.strip()
         if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {"'", '"'}:
             cleaned = cleaned[1:-1]
-        if cleaned:
-            secrets.append(cleaned)
+        if not cleaned:
+            continue
+        is_sensitive_key = any(marker in key_upper for marker in SENSITIVE_ENV_KEY_MARKERS)
+        if not is_sensitive_key:
+            if key_upper in NON_SECRET_ENV_KEYS:
+                continue
+            lowered = cleaned.lower()
+            if lowered in NON_SECRET_ENV_VALUES:
+                continue
+            if cleaned.isdigit() and len(cleaned) <= 5:
+                continue
+        secrets.append(cleaned)
     return secrets

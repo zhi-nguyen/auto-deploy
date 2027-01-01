@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -100,7 +102,16 @@ class ProfileService:
 
     def _write_all(self, items: list[dict[str, object]]) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        self._path.write_text(json.dumps(items, indent=2, ensure_ascii=False), encoding="utf-8")
+        payload = json.dumps(items, indent=2, ensure_ascii=False)
+        fd, tmp_name = tempfile.mkstemp(prefix=".profiles_", suffix=".tmp", dir=str(self._path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            os.replace(tmp_name, self._path)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
 
     def list_profiles(self) -> list[HostProfile]:
         return [HostProfile.model_validate(item) for item in self._read_all()]
@@ -124,6 +135,17 @@ class ProfileService:
                         logger.warning("Failed storing %s in OS Keyring: %s", field_name, type(exc).__name__)
         elif payload.save_secrets_to_keyring and not self._keyring_available:
             logger.warning("OS Keyring unavailable; secrets were NOT saved to disk.")
+
+        if not saved_any_secret and self._keyring_available:
+            saved_any_secret = any(
+                bool(
+                    self._keyring.get_password(
+                        KEYRING_SERVICE_NAME,
+                        _secret_account_key(profile_id, field_name),
+                    )
+                )
+                for field_name in _SECRET_FIELDS
+            )
 
         # Explicitly omit secret fields from the persisted JSON object.
         profile = HostProfile(

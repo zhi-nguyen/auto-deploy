@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from pathlib import Path
 
 from app.core.constants import MAX_HISTORY_ENTRIES
@@ -36,7 +38,16 @@ class HistoryService:
 
     def _write_raw(self, entries: list[dict[str, object]]) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        self._path.write_text(json.dumps(entries, indent=2, ensure_ascii=False), encoding="utf-8")
+        payload = json.dumps(entries, indent=2, ensure_ascii=False)
+        fd, tmp_name = tempfile.mkstemp(prefix=".history_", suffix=".tmp", dir=str(self._path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            os.replace(tmp_name, self._path)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
 
     def record_job(
         self,

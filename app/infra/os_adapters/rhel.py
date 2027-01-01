@@ -51,7 +51,11 @@ class RhelAdapter(OsAdapter):
         return "dnf -y install nginx && systemctl enable --now nginx"
 
     def install_certbot_command(self) -> str:
-        return "dnf -y install certbot python3-certbot-nginx"
+        return (
+            ". /etc/os-release && "
+            "if [ \"${ID}\" != \"fedora\" ]; then dnf -y install epel-release || true; fi && "
+            "dnf -y install certbot python3-certbot-nginx"
+        )
 
     def install_git_command(self) -> str:
         return "dnf -y install git"

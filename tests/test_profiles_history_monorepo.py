@@ -133,8 +133,9 @@ def test_monorepo_scan_and_compose_generation(tmp_path: Path) -> None:
             bind_loopback=True,
         )
     )
-    assert '"127.0.0.1:80:80"' in generated.compose_yaml
+    assert '"127.0.0.1:8080:80"' in generated.compose_yaml
     assert '"127.0.0.1:8000:8000"' in generated.compose_yaml
+    assert "../../shared/.env" in generated.compose_yaml
     assert "postgres:" in generated.compose_yaml
     assert "redis:" in generated.compose_yaml
     assert "app_net:" in generated.compose_yaml

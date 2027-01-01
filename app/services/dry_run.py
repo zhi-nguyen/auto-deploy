@@ -8,9 +8,11 @@ from app.core.constants import (
     COMPOSE_FILENAMES,
     CURRENT_SYMLINK_NAME,
     DEPLOY_MODE_DOCKER,
+    ENV_FILENAME,
     RELEASES_DIR_NAME,
     SHARED_DIR_NAME,
     SOURCE_TYPE_GIT,
+    STACK_DOCKERFILE,
     STACK_STATIC,
     STACK_VITE_SPA,
 )
@@ -83,10 +85,17 @@ def build_dry_run_preview(request: DeployRequest) -> DryRunResponse:
         )
 
     if cfg.deploy_mode == DEPLOY_MODE_DOCKER:
+        include_env = bool(cfg.env_content.strip()) or (ENV_FILENAME in cfg.shared_items)
+        env_flag = f"--env-file {quote_arg(shared_env)} " if include_env else ""
         if cfg.generate_docker_templates:
-            df = cfg.custom_dockerfile or generate_dockerfile(
-                cfg.stack_id, cfg.app_port, cfg.build_command, cfg.start_command
-            )
+            if cfg.extra_dockerfiles:
+                for rel_df, df_body in cfg.extra_dockerfiles.items():
+                    templates[rel_df] = df_body
+            else:
+                df = cfg.custom_dockerfile or generate_dockerfile(
+                    cfg.stack_id, cfg.app_port, cfg.build_command, cfg.start_command
+                )
+                templates["Dockerfile"] = df
             cp = cfg.custom_compose or generate_compose_yaml(
                 cfg.service_name,
                 cfg.app_port,
@@ -94,36 +103,55 @@ def build_dry_run_preview(request: DeployRequest) -> DryRunResponse:
                 vps_shared_dir="../../shared",
                 container_port=80 if cfg.stack_id in {STACK_STATIC, STACK_VITE_SPA} else cfg.app_port,
                 bind_loopback=True,
+                include_env_file=include_env,
             )
-            templates["Dockerfile"] = df
             templates["compose.yaml"] = cp
-            commands.append(f"# Upload generated Dockerfile & compose.yaml (bound to 127.0.0.1:{cfg.app_port})")
-        compose_name = cfg.compose_file or COMPOSE_FILENAMES[0]
-        commands.append(
-            f"cd {quote_arg(release_dir)} && docker compose --env-file {quote_arg(shared_env)} "
-            f"-f {quote_arg(compose_name)} up -d --build --remove-orphans"
-        )
+            commands.append(f"# Upload generated Dockerfile(s) & compose.yaml (bound to 127.0.0.1:{cfg.app_port})")
+            compose_name = cfg.compose_file or COMPOSE_FILENAMES[0]
+            commands.append(
+                f"cd {quote_arg(release_dir)} && docker compose -p {quote_arg(cfg.service_name)} "
+                f"{env_flag}-f {quote_arg(compose_name)} up -d --build --remove-orphans"
+            )
+        elif cfg.stack_id == STACK_DOCKERFILE and not cfg.compose_file:
+            commands.append(
+                f"cd {quote_arg(release_dir)} && docker build -t {quote_arg(cfg.service_name + ':latest')} . && "
+                f"docker rm -f {quote_arg(cfg.service_name)} && "
+                f"docker run -d --name {quote_arg(cfg.service_name)} --restart unless-stopped "
+                f"{env_flag}-p 127.0.0.1:{cfg.app_port}:{cfg.app_port} {quote_arg(cfg.service_name + ':latest')}"
+            )
+        else:
+            compose_name = cfg.compose_file or COMPOSE_FILENAMES[0]
+            commands.append(
+                f"cd {quote_arg(release_dir)} && docker compose -p {quote_arg(cfg.service_name)} "
+                f"{env_flag}-f {quote_arg(compose_name)} up -d --build --remove-orphans"
+            )
     else:
-        if cfg.install_command.strip():
+        if cfg.install_command.strip() and not cfg.local_build_enabled:
             commands.append(f"cd {quote_arg(release_dir)} && {cfg.install_command}")
             warnings.append("Custom install_command runs as shell script on VPS — review carefully.")
         if cfg.build_command.strip() and not cfg.local_build_enabled:
             commands.append(f"cd {quote_arg(release_dir)} && {cfg.build_command}")
             warnings.append("Custom build_command runs as shell script on VPS — review carefully.")
         commands.append(f"ln -sfn {quote_arg(release_dir)} {quote_arg(current_link)}")
-        if cfg.start_command.strip() and cfg.stack_id != STACK_STATIC:
-            commands.append(f"cd {quote_arg(current_link)} && nohup bash -lc {quote_arg(cfg.start_command)} &")
+        if cfg.start_command.strip() and cfg.stack_id not in {STACK_STATIC, STACK_VITE_SPA}:
+            commands.append(
+                f"# Start '{cfg.service_name}' via systemd unit (or setsid + pidfile, sourcing shared/.env): {cfg.start_command}"
+            )
 
-    if cfg.healthcheck_enabled and cfg.stack_id != STACK_STATIC:
+    if cfg.healthcheck_enabled and (
+        cfg.deploy_mode == DEPLOY_MODE_DOCKER or cfg.stack_id not in {STACK_STATIC, STACK_VITE_SPA}
+    ):
         commands.append(f"curl -fsS http://127.0.0.1:{cfg.app_port}{cfg.healthcheck_path}")
 
     if cfg.nginx_enabled and cfg.domain:
         snip = nginx_snippet_path(cfg.domain)
-        is_static = cfg.stack_id in {STACK_STATIC, STACK_VITE_SPA}
+        is_static = (cfg.deploy_mode != DEPLOY_MODE_DOCKER) and (
+            cfg.stack_id in {STACK_STATIC, STACK_VITE_SPA}
+        )
         static_root = (
-            posixpath.join(current_link, "dist")
-            if cfg.stack_id == STACK_VITE_SPA
-            else current_link
+            current_link
+            if (cfg.local_build_enabled or cfg.stack_id == STACK_STATIC)
+            else posixpath.join(current_link, "dist")
         )
         templates[snip] = generate_nginx_proxy_snippet(
             cfg.app_port, is_static=is_static, static_root=static_root
@@ -135,7 +163,8 @@ def build_dry_run_preview(request: DeployRequest) -> DryRunResponse:
         commands.append("nginx -t && systemctl reload nginx")
         if cfg.ssl_enabled and cfg.ssl_email:
             commands.append(
-                f"certbot --nginx --non-interactive --agree-tos -m {quote_arg(cfg.ssl_email)} -d {quote_arg(cfg.domain)}"
+                f"certbot --nginx --non-interactive --agree-tos --redirect "
+                f"-m {quote_arg(cfg.ssl_email)} -d {quote_arg(cfg.domain)}"
             )
 
     if cfg.prune_enabled:
