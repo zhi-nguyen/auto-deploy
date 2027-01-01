@@ -161,7 +161,10 @@ async def inspect_vps(ssh: AsyncSSHClient, config: VPSConfig) -> ConnectionCheck
         "else echo \"docker_compose=\"; fi; "
         "if command -v docker >/dev/null 2>&1; then "
         "(docker info >/dev/null 2>&1 && echo \"docker_access=1\" || echo \"docker_access=0\"); "
-        "else echo \"docker_access=\"; fi"
+        "else echo \"docker_access=\"; fi; "
+        "if command -v python3 >/dev/null 2>&1; then "
+        "(python3 -c 'import venv, ensurepip' >/dev/null 2>&1 && echo \"py_venv=1\" || echo \"py_venv=0\"); "
+        "else echo \"py_venv=\"; fi"
     )
     tools_res = await ssh.run_command(tools_cmd)
     td = _parse_kv_output(tools_res.stdout)
@@ -169,6 +172,11 @@ async def inspect_vps(ssh: AsyncSSHClient, config: VPSConfig) -> ConnectionCheck
         warnings.append(
             f"Docker is installed, but user '{config.vps_user}' cannot access docker.sock "
             "(not in the 'docker' group or daemon is stopped)."
+        )
+    if td.get("python3") and td.get("py_venv") == "0":
+        warnings.append(
+            "python3-venv / ensurepip is missing on this VPS. "
+            "Install it (e.g. 'sudo apt install -y python3-venv') before deploying Python Native apps."
         )
     tools = ToolAvailability(
         git=td.get("git") or None,

@@ -58,11 +58,13 @@ from app.infra.git_ops import clone_git_release
 from app.infra.known_hosts import KnownHostsManager
 from app.infra.native_ops import (
     cleanup_failed_release,
+    ensure_vps_path_writable,
+    finalize_systemd_unit_backup,
     get_current_release_target,
     link_shared_items,
     prepare_native_directories,
     prune_old_releases,
-    restart_systemd_if_present,
+    restore_systemd_unit_backup,
     run_http_healthcheck,
     start_native_service,
     stop_native_pid_service,
@@ -357,6 +359,14 @@ class DeployService:
                     # Step 3: Prepare releases/ & shared/
                     current_step = "prepare"
                     runtime.set_step(current_step, STEP_STATUS_RUNNING)
+                    await ensure_vps_path_writable(
+                        ssh,
+                        vps.vps_path,
+                        vps.vps_user,
+                        can_use_sudo=can_use_systemd,
+                        cancel_event=runtime.cancel_event,
+                        on_log=lambda line: runtime.emit(LOG_LEVEL_INFO, current_step, line),
+                    )
                     prev_release_dir = await get_current_release_target(ssh, vps.vps_path)
                     paths = await prepare_native_directories(
                         ssh,
@@ -642,6 +652,8 @@ class DeployService:
                         cancel_event=runtime.cancel_event,
                     )
                     switched_symlink = True
+                elif native_mode_used == "systemd":
+                    await finalize_systemd_unit_backup(ssh, cfg.service_name)
 
                 # Step 8: Idempotent Nginx reverse proxy & optional Certbot SSL
                 current_step = "nginx_ssl"
@@ -807,7 +819,7 @@ class DeployService:
                     await switch_current_symlink(ssh, prev_release_dir, current_link)
                     rolled_back = True
                     if native_mode_used == "systemd":
-                        await restart_systemd_if_present(
+                        await restore_systemd_unit_backup(
                             ssh,
                             cfg.service_name,  # type: ignore[attr-defined]
                             on_log=lambda line: runtime.emit(LOG_LEVEL_WARN, "rollback", line),

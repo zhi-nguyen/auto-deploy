@@ -633,3 +633,24 @@ def test_dockerfile_split_build_and_run_helpers() -> None:
     )
     assert "docker run -d" in ssh.commands[-1]
     assert "-v /srv/apps/a/shared/data:/app/data" in ssh.commands[-1]
+
+
+async def test_ensure_vps_path_writable_and_systemd_backup_restore() -> None:
+    from app.infra.native_ops import (
+        ensure_vps_path_writable,
+        finalize_systemd_unit_backup,
+        restore_systemd_unit_backup,
+    )
+
+    ssh_need = RecordingSSH(responses={"[ -d ": CommandResult(0, "NEED", "")})
+    await ensure_vps_path_writable(ssh_need, "/srv/apps/myapp", "ubuntu", can_use_sudo=True)  # type: ignore[arg-type]
+    assert any("install -d -m 0755 -o ubuntu -g ubuntu /srv/apps/myapp" in c for c in ssh_need.commands)
+
+    ssh_bak = RecordingSSH(responses={".autodeploy.bak": CommandResult(0, "HAS_BAK", "")})
+    restored = await restore_systemd_unit_backup(ssh_bak, "api")  # type: ignore[arg-type]
+    assert restored is True
+    assert any("systemctl daemon-reload && systemctl restart autodeploy-api.service" in c for c in ssh_bak.commands)
+
+    ssh_fin = RecordingSSH()
+    await finalize_systemd_unit_backup(ssh_fin, "api")  # type: ignore[arg-type]
+    assert any("rm -f /etc/systemd/system/autodeploy-api.service.autodeploy.bak" in c for c in ssh_fin.commands)

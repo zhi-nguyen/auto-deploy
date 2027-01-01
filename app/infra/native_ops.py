@@ -26,6 +26,8 @@ from app.core.security import (
     validate_release_id,
     validate_service_name,
     validate_shared_relpath,
+    validate_vps_path,
+    validate_vps_user,
 )
 from app.infra.os_adapters.base import OsAdapter
 from app.infra.os_adapters.debian_ubuntu import DebianUbuntuAdapter
@@ -46,6 +48,37 @@ def build_release_paths(vps_path: str, release_id: str) -> dict[str, str]:
         "current_link": current_link,
         "shared_env": posixpath.join(shared_dir, ENV_FILENAME),
     }
+
+
+async def ensure_vps_path_writable(
+    ssh: AsyncSSHClient,
+    vps_path: str,
+    vps_user: str,
+    *,
+    can_use_sudo: bool = False,
+    cancel_event: asyncio.Event | None = None,
+    on_log: Callable[[str], None] | None = None,
+) -> None:
+    """Create VPS_PATH owned by vps_user via sudo when missing or unwritable."""
+    safe_path = validate_vps_path(vps_path)
+    safe_user = validate_vps_user(vps_user)
+    probe = await ssh.run_command(
+        f"[ -d {quote_arg(safe_path)} ] && [ -w {quote_arg(safe_path)} ] && echo OK || echo NEED",
+        cancel_event=cancel_event,
+        check=False,
+    )
+    if "OK" in probe.stdout or not can_use_sudo:
+        return
+    if on_log:
+        on_log(f"Creating/preparing {safe_path} owned by '{safe_user}' via sudo...")
+    await ssh.run_command(
+        f"install -d -m 0755 -o {quote_arg(safe_user)} -g {quote_arg(safe_user)} {quote_arg(safe_path)}",
+        on_stdout=on_log,
+        on_stderr=on_log,
+        use_sudo=True,
+        cancel_event=cancel_event,
+        check=True,
+    )
 
 
 async def prepare_native_directories(
@@ -284,6 +317,7 @@ async def start_native_service(
             on_mode_selected("systemd")
         unit_name = systemd_unit_name(safe_name)
         unit_path = posixpath.join("/etc/systemd/system", unit_name)
+        bak_path = f"{unit_path}.autodeploy.bak"
         unit_content = generate_systemd_unit(
             safe_name,
             current_link,
@@ -295,6 +329,7 @@ async def start_native_service(
         try:
             await ssh.upload_bytes(unit_content.encode("utf-8"), tmp_unit, mode=POSIX_FILE_MODE)
             await ssh.run_command(
+                f"([ -f {quote_arg(unit_path)} ] && cp -p {quote_arg(unit_path)} {quote_arg(bak_path)} || rm -f {quote_arg(bak_path)}) && "
                 f"install -m 0644 -o root -g root {quote_arg(tmp_unit)} {quote_arg(unit_path)} && "
                 f"systemctl daemon-reload && systemctl enable {quote_arg(unit_name)} && "
                 f"systemctl restart {quote_arg(unit_name)}",
@@ -370,6 +405,54 @@ async def start_native_service(
     if on_log:
         on_log(f"Started native app via setsid (PID saved in {pid_file}, env sourced).")
     return "pidfile"
+
+
+async def restore_systemd_unit_backup(
+    ssh: AsyncSSHClient,
+    service_name: str,
+    *,
+    use_sudo: bool = True,
+    on_log: Callable[[str], None] | None = None,
+) -> bool:
+    """Restore previous systemd unit backup on failed deploy and restart it."""
+    unit_name = systemd_unit_name(service_name)
+    unit_path = posixpath.join("/etc/systemd/system", unit_name)
+    bak_path = f"{unit_path}.autodeploy.bak"
+    probe = await ssh.run_command(
+        f"[ -f {quote_arg(bak_path)} ] && echo HAS_BAK || echo NO_BAK",
+        use_sudo=use_sudo,
+        check=False,
+    )
+    if "HAS_BAK" in probe.stdout:
+        await ssh.run_command(
+            f"mv -f {quote_arg(bak_path)} {quote_arg(unit_path)} && "
+            f"systemctl daemon-reload && systemctl restart {quote_arg(unit_name)}",
+            on_stdout=on_log,
+            on_stderr=on_log,
+            use_sudo=use_sudo,
+            check=False,
+        )
+        if on_log:
+            on_log(f"Restored previous systemd unit backup and restarted '{unit_name}'.")
+        return True
+    return await restart_systemd_if_present(
+        ssh,
+        service_name,
+        use_sudo=use_sudo,
+        on_log=on_log,
+    )
+
+
+async def finalize_systemd_unit_backup(
+    ssh: AsyncSSHClient,
+    service_name: str,
+    *,
+    use_sudo: bool = True,
+) -> None:
+    """Remove temporary systemd unit backup after healthcheck succeeds."""
+    unit_name = systemd_unit_name(service_name)
+    bak_path = f"{posixpath.join('/etc/systemd/system', unit_name)}.autodeploy.bak"
+    await ssh.run_command(f"rm -f {quote_arg(bak_path)}", use_sudo=use_sudo, check=False)
 
 
 async def restart_systemd_if_present(
